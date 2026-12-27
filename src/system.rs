@@ -7,8 +7,8 @@ use std::{
 
 use anyhow::{Result, anyhow};
 use sysinfo::{
-    Components, Disks, Networks, Pid, Process, ProcessRefreshKind, ProcessesToUpdate, Signal,
-    System, UpdateKind, Users,
+    Components, Disks, Networks, Pid, Process, ProcessRefreshKind, ProcessStatus,
+    ProcessesToUpdate, Signal, System, UpdateKind, Users,
 };
 use tokio::sync::mpsc::Sender;
 
@@ -39,6 +39,8 @@ pub struct DiskInfo {
     pub mount: String,
     pub used: u64,
     pub total: u64,
+    pub read: f64,
+    pub write: f64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -55,6 +57,9 @@ pub struct ProcessInfo {
     pub mem: u64,
     pub read: f64,
     pub write: f64,
+    pub state: &'static str,
+    /// 起動してからの秒数。
+    pub uptime: u64,
     pub container_id: Option<String>,
 }
 
@@ -153,6 +158,8 @@ impl Collector {
                 mount: disk.mount_point().display().to_string(),
                 used: disk.total_space().saturating_sub(disk.available_space()),
                 total: disk.total_space(),
+                read: per_sec(usage.read_bytes),
+                write: per_sec(usage.written_bytes),
             });
         }
 
@@ -244,8 +251,23 @@ impl Collector {
             mem: process.memory(),
             read: io.read_bytes as f64 / secs,
             write: io.written_bytes as f64 / secs,
+            state: state_label(process.status()),
+            uptime: process.run_time(),
             container_id,
         }
+    }
+}
+
+fn state_label(status: ProcessStatus) -> &'static str {
+    match status {
+        ProcessStatus::Run => "run",
+        ProcessStatus::Sleep => "sleep",
+        ProcessStatus::Idle => "idle",
+        ProcessStatus::UninterruptibleDiskSleep => "disk",
+        ProcessStatus::Stop | ProcessStatus::Tracing => "stop",
+        ProcessStatus::Zombie => "zombie",
+        ProcessStatus::Dead => "dead",
+        _ => "-",
     }
 }
 

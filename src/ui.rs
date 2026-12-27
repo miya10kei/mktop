@@ -36,7 +36,7 @@ const CORE_COLORS: [Color; 6] = [
 ];
 const PID_WIDTH: u16 = 8;
 const SIDE_BY_SIDE_WIDTH: u16 = 150;
-const HELP: [(&str, &str); 27] = [
+const HELP: [(&str, &str); 28] = [
     ("", "General"),
     ("Tab / Shift+Tab", "move focus"),
     ("e", "expand the focused panel"),
@@ -63,6 +63,7 @@ const HELP: [(&str, &str); 27] = [
     ("x", "send SIGTERM"),
     ("X", "send SIGKILL"),
     ("p", "sort by PID"),
+    ("u", "sort by uptime"),
     ("", "press any key to close"),
 ];
 
@@ -280,7 +281,7 @@ fn draw_footer(frame: &mut Frame, app: &mut App, area: Rect) {
                 ("t", "tree"),
                 ("x/X", "term/kill"),
                 ("/", "filter"),
-                ("c/m/n/p", "sort"),
+                ("c/m/n/p/u", "sort"),
                 ("e", "expand"),
                 ("Esc", "unlink"),
             ],
@@ -508,20 +509,40 @@ fn draw_disk(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_usage(frame: &mut Frame, app: &App, area: Rect) {
+    const USED_WIDTH: u16 = 60;
+    let has_used = area.width >= USED_WIDTH;
     let rows = app.system.iter().flat_map(|s| &s.disks).map(|disk| {
         let used = disk.used as f64 / disk.total.max(1) as f64 * 100.0;
-        Row::new([
+        let mut cells = vec![
             Cell::new(disk.mount.clone()),
             right(format!("{used:.0}%")).fg(load_color(used)),
-            right(format!("{}/{}", bytes(disk.used), bytes(disk.total))),
-        ])
+            right(bytes(disk.total.saturating_sub(disk.used))),
+            right(bytes(disk.total)),
+            right(rate(disk.read)),
+            right(rate(disk.write)),
+        ];
+        if has_used {
+            cells.insert(2, right(bytes(disk.used)));
+        }
+        Row::new(cells)
     });
-    let widths = [
-        Constraint::Fill(1),
-        Constraint::Length(5),
-        Constraint::Length(13),
+    let mut columns = vec![
+        ("MOUNT", Constraint::Fill(1)),
+        ("USE%", Constraint::Length(4)),
+        ("FREE", Constraint::Length(5)),
+        ("TOTAL", Constraint::Length(5)),
+        ("READ", Constraint::Length(7)),
+        ("WRITE", Constraint::Length(7)),
     ];
-    let table = Table::new(rows, widths).block(panel(app, Panel::Usage, " Disk usage ".bold()));
+    if has_used {
+        columns.insert(2, ("USED", Constraint::Length(5)));
+    }
+    let header = columns
+        .iter()
+        .map(|(label, _)| header_text(label.to_string(), *label != "MOUNT"));
+    let table = Table::new(rows, columns.iter().map(|(_, width)| *width))
+        .header(Row::new(header))
+        .block(panel(app, Panel::Usage, " Disk usage ".bold()));
     frame.render_widget(table, area);
 }
 
@@ -768,6 +789,16 @@ fn command_cell(prefix: &str, summary: String) -> Cell<'static> {
     ]))
 }
 
+fn state_cell(state: &str) -> Cell<'static> {
+    let color = match state {
+        "run" => Color::Green,
+        "disk" | "stop" => Color::Yellow,
+        "zombie" | "dead" => Color::Red,
+        _ => MUTED,
+    };
+    Cell::new(state.to_string()).fg(color)
+}
+
 fn process_columns<'a>() -> Vec<Column<ProcessRow<'a>>> {
     vec![
         Column {
@@ -803,11 +834,38 @@ fn process_columns<'a>() -> Vec<Column<ProcessRow<'a>>> {
             cell: |_, p| right(bytes(p.mem)),
         },
         Column {
+            label: "MEM%",
+            width: Constraint::Length(5),
+            sort: None,
+            right: true,
+            min_width: 85,
+            cell: |app, p| {
+                let total = app.system.as_ref().map_or(0, |s| s.mem_total).max(1);
+                right(format!("{:.1}", p.mem as f64 / total as f64 * 100.0))
+            },
+        },
+        Column {
+            label: "STATE",
+            width: Constraint::Length(6),
+            sort: None,
+            right: false,
+            min_width: 70,
+            cell: |_, p| state_cell(p.state),
+        },
+        Column {
+            label: "UPTIME",
+            width: Constraint::Length(8),
+            sort: Some(SortBy::Uptime),
+            right: true,
+            min_width: 70,
+            cell: |_, p| right(duration(p.uptime)),
+        },
+        Column {
             label: "READ",
             width: Constraint::Length(8),
             sort: None,
             right: true,
-            min_width: 100,
+            min_width: 120,
             cell: |_, p| right(rate(p.read)),
         },
         Column {
@@ -815,7 +873,7 @@ fn process_columns<'a>() -> Vec<Column<ProcessRow<'a>>> {
             width: Constraint::Length(8),
             sort: None,
             right: true,
-            min_width: 100,
+            min_width: 120,
             cell: |_, p| right(rate(p.write)),
         },
         Column {
@@ -823,7 +881,7 @@ fn process_columns<'a>() -> Vec<Column<ProcessRow<'a>>> {
             width: Constraint::Length(9),
             sort: None,
             right: false,
-            min_width: 60,
+            min_width: 100,
             cell: |_, p| Cell::new(p.user.clone()),
         },
         Column {
@@ -903,6 +961,8 @@ fn draw_top(
     let is_shown = |title: &str| match title {
         "PPID" => false,
         "%CPU" | "MEM" | "TIME" => true,
+        "%MEM" => !app.is_dock && area.width >= 85,
+        "STATE" | "UPTIME" => !app.is_dock && area.width >= 70,
         _ => !app.is_dock,
     };
     let pid = top.titles.iter().position(|title| title == "PID");
@@ -928,16 +988,18 @@ fn draw_top(
         Row::new(columns.iter().map(|column| {
             if *column == command {
                 command_cell(prefix, command::summarize_line(&text(row, command)))
+            } else if top.titles[*column] == "STATE" {
+                state_cell(&text(row, *column))
             } else {
                 right(text(row, *column))
             }
         }))
     });
-    let header = Row::new(
-        columns
-            .iter()
-            .map(|column| header_text(text(&top.titles, *column), *column != command)),
-    );
+    let header = Row::new(columns.iter().map(|column| {
+        let title = text(&top.titles, *column);
+        let is_right = *column != command && title != "STATE";
+        header_text(title, is_right)
+    }));
     let table = Table::new(body, widths)
         .header(header)
         .row_highlight_style(Style::new().bg(SELECTED))

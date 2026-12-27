@@ -470,8 +470,9 @@ async fn perform(host: &DockerHost, id: &str, action: ContainerAction) -> Result
 }
 
 /// 使える`ps`の書式はDockerホストのOSで違う（Rancher DesktopのVMはBusyBox）ため、詳しい順に試す。
-const PS_FORMATS: [Option<&str>; 3] = [
-    Some("-eo pid,ppid,pcpu,rss,args --sort=-pcpu"),
+const PS_FORMATS: [Option<&str>; 4] = [
+    Some("-eo pid,ppid,pcpu,pmem,rss,stat,etime,args --sort=-pcpu"),
+    Some("-o pid,ppid,rss,stat,etime,args"),
     Some("-o pid,ppid,rss,args"),
     None,
 ];
@@ -498,16 +499,50 @@ async fn top(host: &DockerHost, id: &str) -> Result<TopTable> {
 }
 
 fn normalize_top(mut titles: Vec<String>, mut rows: Vec<Vec<String>>) -> TopTable {
-    if let Some(column) = titles.iter().position(|title| title == "RSS") {
-        titles[column] = "MEM".into();
+    type Convert = fn(&str) -> Option<String>;
+    let columns: [(&str, &str, Convert); 3] = [
+        // BusyBoxのpsは大きな値を「12m」のように単位付きで返すので、そのまま残す
+        ("RSS", "MEM", |cell| {
+            Some(crate::format::bytes(cell.parse::<u64>().ok()? * 1024))
+        }),
+        ("STAT", "STATE", |cell| {
+            let label = match cell.chars().next()? {
+                'R' => "run",
+                'S' => "sleep",
+                'I' => "idle",
+                'D' => "disk",
+                'T' | 't' => "stop",
+                'Z' => "zombie",
+                'X' => "dead",
+                _ => return None,
+            };
+            Some(label.into())
+        }),
+        ("ELAPSED", "UPTIME", |cell| {
+            parse_elapsed(cell).map(crate::format::duration)
+        }),
+    ];
+    for (from, to, convert) in columns {
+        let Some(column) = titles.iter().position(|title| title == from) else {
+            continue;
+        };
+        titles[column] = to.into();
         for cell in rows.iter_mut().filter_map(|row| row.get_mut(column)) {
-            // BusyBoxのpsは大きな値を「12m」のように単位付きで返すので、そのまま残す
-            if let Ok(kib) = cell.parse::<u64>() {
-                *cell = crate::format::bytes(kib * 1024);
+            if let Some(text) = convert(cell) {
+                *cell = text;
             }
         }
     }
     TopTable { titles, rows }
+}
+
+/// `ps`の`[[日-]時:]分:秒`を秒に直す。
+fn parse_elapsed(text: &str) -> Option<u64> {
+    let (days, clock) = text.split_once('-').unwrap_or(("0", text));
+    let seconds = clock.split(':').try_fold(0, |total, part| {
+        Some(total * 60 + part.parse::<u64>().ok()?)
+    })?;
+    Some(days.parse::<u64>().ok()? * 86400 + seconds)
 }
 
 async fn follow_logs(
@@ -671,6 +706,22 @@ mod tests {
         assert_eq!(table.titles[1], "MEM");
         assert_eq!(table.rows[0][1], "2.0M");
         assert_eq!(table.rows[1][1], "12m");
+    }
+
+    #[test]
+    fn top_state_and_uptime_match_the_host_columns() {
+        let titles = ["STAT", "ELAPSED"].map(String::from).into();
+        let row = |state: &str, elapsed: &str| vec![state.into(), elapsed.into()];
+        let rows = vec![
+            row("Ss+", "01:05"),
+            row("D", "2-03:04:05"),
+            row("?", "3h20"),
+        ];
+        let table = normalize_top(titles, rows);
+        assert_eq!(table.titles, ["STATE", "UPTIME"]);
+        assert_eq!(table.rows[0], ["sleep", "1m 5s"]);
+        assert_eq!(table.rows[1], ["disk", "2d 3h"]);
+        assert_eq!(table.rows[2], ["?", "3h20"]);
     }
 
     #[test]
