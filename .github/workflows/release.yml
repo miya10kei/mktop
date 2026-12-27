@@ -1,0 +1,54 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+  TAG: ${{ github.ref_name }}
+
+jobs:
+  draft:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: タグとCargo.tomlのバージョンが一致するか確認
+        run: grep -qx "version = \"${TAG#v}\"" Cargo.toml
+      - run: gh release create "$TAG" --draft --verify-tag --title "$TAG" --generate-notes
+
+  build:
+    needs: draft
+    strategy:
+      matrix:
+        include:
+          # Linux版は、glibcの版やディストリビューションを問わず動くよう静的リンクにする
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, platform: linux-x86_64 }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, platform: linux-arm64 }
+          - { os: macos-latest, target: aarch64-apple-darwin, platform: macos-arm64 }
+    runs-on: ${{ matrix.os }}
+    env:
+      TARGET: ${{ matrix.target }}
+      ARCHIVE: mktop-${{ github.ref_name }}-${{ matrix.platform }}.tar.gz
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable && rustup target add "$TARGET"
+      - run: cargo build --release --locked --target "$TARGET"
+      - run: test "$("target/$TARGET/release/mktop" --version)" = "mktop ${TAG#v}"
+      - run: tar -czf "$ARCHIVE" -C "target/$TARGET/release" mktop
+      - run: gh release upload "$TAG" "$ARCHIVE"
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - run: gh release edit "$TAG" --draft=false

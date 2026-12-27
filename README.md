@@ -16,7 +16,22 @@
 
 ## インストール
 
-Rust 1.98以降が必要。
+[mise](https://mise.jdx.dev/)で入れる。ビルド済みのバイナリを使うため、RustやCコンパイラは要らない。
+
+```sh
+mise use -g github:miya10kei/mktop
+```
+
+対応環境はLinux（x86_64・arm64）とmacOS（arm64）。同じバイナリを[Releases](https://github.com/miya10kei/mktop/releases)からも取得できる。
+
+`minimum_release_age`を設定していると、公開直後の版は対象にならない。すぐに使う場合は、mktopだけ対象から外す。
+
+```toml
+[tools]
+"github:miya10kei/mktop" = { version = "latest", minimum_release_age = "0s" }
+```
+
+ソースからビルドするには、Rust 1.98以降とCコンパイラ（リンクに使う）が必要。
 
 ```sh
 cargo install --locked --git https://github.com/miya10kei/mktop
@@ -103,3 +118,5 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 ```
+
+リリースするには、`Cargo.toml`のバージョンを上げ、同じ番号のタグ（例: `v0.2.0`）をpushする。各環境のバイナリをビルドし、すべて成功したときだけ公開する。
