@@ -25,6 +25,14 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         draw_help(frame, area);
         return;
     }
+    if let Some(Modal::Process { title, command }) = &app.modal {
+        let lines = vec![
+            Line::from(title.clone()).fg(ACCENT).bold(),
+            Line::from(command.clone()),
+        ];
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+        return;
+    }
     if let Some(logs) = &app.logs {
         let [title, lines] =
             Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
@@ -186,8 +194,7 @@ fn draw_processes(frame: &mut Frame, app: &App, area: Rect) -> usize {
     let name = app.linked_container().map(|c| c.summary.name.clone());
     match app.top_fallback() {
         Some(Ok(top)) => {
-            let top = compact_top(top);
-            let offset = draw_top(frame, app, &top, Block::new(), area, selected);
+            let offset = draw_top(frame, app, top, Block::new(), area, selected);
             if let Some(name) = name {
                 draw_owner(frame, area, &name);
             }
@@ -207,10 +214,7 @@ fn draw_processes(frame: &mut Frame, app: &App, area: Rect) -> usize {
                 return 0;
             }
             let mut columns = process_columns();
-            columns.retain(|c| matches!(c.label, "PID" | "NAME" | "CPU%" | "MEM" | "COMMAND"));
-            for column in &mut columns {
-                column.min_width = if column.label == "NAME" { 60 } else { 0 };
-            }
+            columns.retain(|c| matches!(c.label, "PID" | "COMMAND" | "CPU%" | "MEM"));
             let list = (app.process_list.sort, selected);
             let offset = draw_table(frame, app, area, Block::new(), &columns, &rows, list);
             if let Some(name) = name {
@@ -221,28 +225,18 @@ fn draw_processes(frame: &mut Frame, app: &App, area: Rect) -> usize {
     }
 }
 
-/// どのコンテナのプロセスかを、見出し行の右端に示す。
+/// どのコンテナのプロセスかを、COMMANDの見出しの位置に示す。
 fn draw_owner(frame: &mut Frame, area: Rect, name: &str) {
-    const OTHER_HEADERS_WIDTH: u16 = 33;
-    let name = Line::from(format!(" {name}")).fg(LINKED).bold();
-    let width = (name.width() as u16).min(area.width.saturating_sub(OTHER_HEADERS_WIDTH));
-    let label = Rect::new(area.right() - width, area.y, width, area.height.min(1));
-    frame.render_widget(name, label);
-}
-
-/// `ps -ef`の既定の列は狭いペインに収まらないため、PIDとコマンドを残す。
-fn compact_top(top: &TopTable) -> TopTable {
-    let kept: Vec<_> = (0..top.titles.len())
-        .filter(|i| {
-            let title = top.titles[*i].as_str();
-            matches!(title, "PID" | "%CPU" | "MEM" | "TIME") || i + 1 == top.titles.len()
-        })
-        .collect();
-    let pick = |row: &Vec<String>| kept.iter().filter_map(|i| row.get(*i).cloned()).collect();
-    TopTable {
-        titles: pick(&top.titles),
-        rows: top.rows.iter().map(pick).collect(),
-    }
+    const NUMBERS_WIDTH: u16 = 16;
+    let x = area.x + PID_WIDTH + 1;
+    let width = area.right().saturating_sub(x + NUMBERS_WIDTH);
+    let label = Rect::new(x, area.y, width, area.height.min(1));
+    frame.render_widget(Clear, label);
+    let line = Line::from(vec![
+        name.to_string().fg(LINKED).bold(),
+        " processes".fg(MUTED),
+    ]);
+    frame.render_widget(line, label);
 }
 
 struct Metric {

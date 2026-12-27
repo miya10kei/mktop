@@ -222,7 +222,15 @@ impl LogView {
 #[derive(Debug)]
 pub enum Modal {
     Help,
-    Confirm { message: String, command: Command },
+    /// 一覧では短く表示しているコマンドの全文。
+    Process {
+        title: String,
+        command: String,
+    },
+    Confirm {
+        message: String,
+        command: Command,
+    },
 }
 
 #[derive(Debug)]
@@ -392,7 +400,7 @@ impl App {
             let ordering = match list.sort.by {
                 SortBy::Cpu => a.cpu.total_cmp(&b.cpu),
                 SortBy::Memory => a.mem.cmp(&b.mem),
-                SortBy::Name => a.name.cmp(&b.name),
+                SortBy::Name => a.summary.cmp(&b.summary),
                 SortBy::Pid | SortBy::Uptime => a.pid.cmp(&b.pid),
             };
             list.sort.apply(ordering).then_with(|| a.pid.cmp(&b.pid))
@@ -689,7 +697,7 @@ impl App {
 
     fn on_modal_key(&mut self, code: KeyCode) -> Option<Command> {
         match self.modal.take()? {
-            Modal::Help => None,
+            Modal::Help | Modal::Process { .. } => None,
             Modal::Confirm { command, .. } if matches!(code, KeyCode::Char('y' | 'Y')) => {
                 Some(command)
             }
@@ -938,11 +946,34 @@ impl App {
             KeyCode::Char('m') => self.process_list.sort.choose(SortBy::Memory),
             KeyCode::Char('n') => self.process_list.sort.choose(SortBy::Name),
             KeyCode::Char('p') => self.process_list.sort.choose(SortBy::Pid),
+            KeyCode::Enter => self.show_process(),
             KeyCode::Char('x') => self.request_kill(KillSignal::Term),
             KeyCode::Char('X') => self.request_kill(KillSignal::Kill),
             _ => self.on_list_key(code),
         }
         None
+    }
+
+    fn show_process(&mut self) {
+        self.pin();
+        let index = self.process_list.selection.index();
+        let details = match self.top_fallback() {
+            Some(Ok(top)) => self.filtered_top(top).get(index).map(|row| {
+                let pid = top.titles.iter().position(|title| title == "PID");
+                let pid = pid.and_then(|column| row.get(column));
+                let command = row.last().cloned().unwrap_or_default();
+                (pid.cloned().unwrap_or_default(), command)
+            }),
+            Some(Err(_)) => None,
+            None => self
+                .visible_processes()
+                .get(index)
+                .map(|p| (format!("{} {}", p.pid, p.user), p.command.clone())),
+        };
+        self.modal = details.map(|(pid, command)| Modal::Process {
+            title: format!("PID {pid}"),
+            command,
+        });
     }
 
     fn request_kill(&mut self, signal: KillSignal) {
@@ -1098,6 +1129,7 @@ pub mod tests {
             start_time: 100,
             name: name.into(),
             command: name.into(),
+            summary: name.into(),
             container_id: container_id.map(str::to_string),
             ..Default::default()
         }
@@ -1297,6 +1329,21 @@ pub mod tests {
         assert_eq!(alert("exited", "Exited (0) 3 minutes ago"), None);
         assert_eq!(alert("exited", "Exited (137) 3 minutes ago"), None);
         assert_eq!(alert("exited", "Exited (1) 5 weeks ago"), None);
+    }
+
+    #[test]
+    fn enter_shows_the_full_command_of_the_selected_process() {
+        let mut app = app();
+        app.focus = Panel::Processes;
+        app.system.as_mut().unwrap().processes[1].command = "/usr/sbin/nginx -g x".into();
+        press(&mut app, KeyCode::Enter);
+        let Some(Modal::Process { command, .. }) = &app.modal else {
+            panic!("details were not shown");
+        };
+        assert_eq!(command, "/usr/sbin/nginx -g x");
+        press(&mut app, KeyCode::Esc);
+        assert!(app.modal.is_none());
+        assert!(app.linked.is_some());
     }
 
     #[test]

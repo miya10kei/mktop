@@ -1,4 +1,5 @@
 mod app;
+mod command;
 mod docker;
 mod event;
 mod format;

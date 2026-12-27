@@ -12,7 +12,7 @@ use sysinfo::{
 };
 use tokio::sync::mpsc::Sender;
 
-use crate::event::Event;
+use crate::{command, event::Event};
 
 #[derive(Clone, Debug, Default)]
 pub struct SystemSnapshot {
@@ -47,6 +47,8 @@ pub struct ProcessInfo {
     pub start_time: u64,
     pub name: String,
     pub command: String,
+    /// 一覧に出す、何が動いているかを表す短い表記。
+    pub summary: String,
     pub user: String,
     pub cpu: f64,
     pub mem: u64,
@@ -213,12 +215,14 @@ impl Collector {
 
     fn describe(&self, process: &Process, secs: f64, container_id: Option<String>) -> ProcessInfo {
         let name = process.name().to_string_lossy().into_owned();
-        let command = process
+        let mut args: Vec<_> = process
             .cmd()
             .iter()
-            .map(|arg| arg.to_string_lossy())
-            .collect::<Vec<_>>()
-            .join(" ");
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        if args.is_empty() {
+            args.push(format!("[{name}]"));
+        }
         let user = process
             .user_id()
             .map(|uid| match self.users.get_user_by_id(uid) {
@@ -230,11 +234,8 @@ impl Collector {
         ProcessInfo {
             pid: process.pid().as_u32(),
             start_time: process.start_time(),
-            command: if command.is_empty() {
-                format!("[{name}]")
-            } else {
-                command
-            },
+            summary: command::summarize(&args),
+            command: args.join(" "),
             name,
             user,
             cpu: process.cpu_usage() as f64,

@@ -17,6 +17,7 @@ use ratatui::{
 
 use crate::{
     app::{App, Container, HostStatus, LogView, Modal, Panel, Sample, Sort, SortBy},
+    command,
     event::TopTable,
     format::{bytes, duration, rate},
 };
@@ -33,8 +34,9 @@ const CORE_COLORS: [Color; 6] = [
     Color::Red,
     Color::LightBlue,
 ];
+const PID_WIDTH: u16 = 8;
 const SIDE_BY_SIDE_WIDTH: u16 = 150;
-const HELP: [(&str, &str); 25] = [
+const HELP: [(&str, &str); 26] = [
     ("", "General"),
     ("Tab / Shift+Tab", "move focus"),
     ("e", "expand the focused panel"),
@@ -56,6 +58,7 @@ const HELP: [(&str, &str); 25] = [
     ("a", "show stopped containers"),
     ("u", "sort by creation time"),
     ("", "Processes"),
+    ("Enter", "show the full command"),
     ("x", "send SIGTERM"),
     ("X", "send SIGKILL"),
     ("p", "sort by PID"),
@@ -125,6 +128,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     draw_footer(frame, app, footer);
     match &app.modal {
         Some(Modal::Help) => draw_help(frame),
+        Some(Modal::Process { title, command }) => draw_process(frame, title, command),
         Some(Modal::Confirm { message, .. }) => draw_confirm(frame, message),
         None => {}
     }
@@ -271,6 +275,7 @@ fn draw_footer(frame: &mut Frame, app: &mut App, area: Rect) {
             Panel::Processes => &[
                 ("?", "help"),
                 ("Tab", "focus"),
+                ("Enter", "full command"),
                 ("x/X", "term/kill"),
                 ("/", "filter"),
                 ("c/m/n/p", "sort"),
@@ -754,19 +759,19 @@ fn process_columns() -> Vec<Column<crate::system::ProcessInfo>> {
     vec![
         Column {
             label: "PID",
-            width: Constraint::Length(8),
+            width: Constraint::Length(PID_WIDTH),
             sort: Some(SortBy::Pid),
             right: true,
             min_width: 0,
             cell: |_, p| right(p.pid.to_string()),
         },
         Column {
-            label: "NAME",
-            width: Constraint::Fill(2),
+            label: "COMMAND",
+            width: Constraint::Fill(3),
             sort: Some(SortBy::Name),
             right: false,
             min_width: 0,
-            cell: |_, p| Cell::new(p.name.clone()),
+            cell: |_, p| Cell::new(p.summary.clone()),
         },
         Column {
             label: "CPU%",
@@ -822,14 +827,6 @@ fn process_columns() -> Vec<Column<crate::system::ProcessInfo>> {
                 Cell::new(name.unwrap_or_default()).fg(LINKED)
             },
         },
-        Column {
-            label: "COMMAND",
-            width: Constraint::Fill(4),
-            sort: None,
-            right: false,
-            min_width: 80,
-            cell: |_, p| Cell::new(p.command.clone()).fg(Color::Gray),
-        },
     ]
 }
 
@@ -866,7 +863,10 @@ fn draw_processes(frame: &mut Frame, app: &mut App, area: Rect) {
             title.insert(1, format!("{} ", rows.len()).into());
             let block = panel(app, Panel::Processes, title);
             let list = (app.process_list.sort, selected);
-            draw_table(frame, app, area, block, &process_columns(), &rows, list)
+            let mut columns = process_columns();
+            // 絞り込み中はどの行も同じコンテナなので、コマンドに幅を譲る
+            columns.retain(|c| c.label != "CONTAINER" || app.linked.is_none());
+            draw_table(frame, app, area, block, &columns, &rows, list)
         }
     };
     app.first_rows.insert(Panel::Processes, offset);
@@ -882,19 +882,47 @@ fn draw_top(
 ) -> usize {
     let height = block.inner(area).height;
     let rows = app.filtered_top(top);
-    let last = top.titles.len().saturating_sub(1);
-    let widths = (0..top.titles.len()).map(|column| {
-        if column == last {
+    let command = top.titles.len().saturating_sub(1);
+    let is_shown = |title: &str| !app.is_dock || matches!(title, "%CPU" | "MEM" | "TIME");
+    let pid = top.titles.iter().position(|title| title == "PID");
+    let others = (0..command).filter(|i| Some(*i) != pid && is_shown(&top.titles[*i]));
+    let columns: Vec<_> = pid.into_iter().chain([command]).chain(others).collect();
+    let widths = columns.iter().map(|column| {
+        if *column == command {
             return Constraint::Fill(1);
         }
         let cells = rows
             .iter()
-            .filter_map(|row| row.get(column))
-            .chain(top.titles.get(column));
-        Constraint::Length(cells.map(|cell| cell.chars().count()).max().unwrap_or(0) as u16)
+            .filter_map(|row| row.get(*column))
+            .chain(top.titles.get(*column));
+        let width = cells.map(|cell| cell.chars().count()).max().unwrap_or(0) as u16;
+        Constraint::Length(if Some(*column) == pid {
+            PID_WIDTH
+        } else {
+            width
+        })
     });
-    let table = Table::new(rows.iter().map(|row| Row::new(row.iter().cloned())), widths)
-        .header(Row::new(top.titles.clone()).style(Style::new().fg(ACCENT).bold()))
+    let cell = |row: &[String], column: usize| {
+        let text = row.get(column).cloned().unwrap_or_default();
+        if column == command {
+            Cell::new(text)
+        } else {
+            right(text)
+        }
+    };
+    let body = rows.iter().map(|row| {
+        Row::new(columns.iter().map(|column| {
+            if *column == command {
+                let line = row.last().map(String::as_str).unwrap_or_default();
+                Cell::new(command::summarize_line(line))
+            } else {
+                cell(row, *column)
+            }
+        }))
+    });
+    let header = Row::new(columns.iter().map(|column| cell(&top.titles, *column)));
+    let table = Table::new(body, widths)
+        .header(header.style(Style::new().fg(ACCENT).bold()))
         .row_highlight_style(Style::new().bg(SELECTED))
         .block(block);
     let mut state = centered_state(rows.len(), selected, height);
@@ -979,6 +1007,18 @@ fn draw_confirm(frame: &mut Frame, message: &str) {
         ]),
     ];
     let body = Paragraph::new(text).centered().wrap(Wrap { trim: true });
+    frame.render_widget(body.block(block), area);
+}
+
+fn draw_process(frame: &mut Frame, title: &str, command: &str) {
+    let width = (frame.area().width * 4 / 5).max(40);
+    let lines = Line::from(command).width() as u16 / width.saturating_sub(2) + 2;
+    let area = popup(frame, width, lines + 2);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(ACCENT))
+        .title(format!(" {title} "));
+    let body = Paragraph::new(command.to_string()).wrap(Wrap { trim: false });
     frame.render_widget(body.block(block), area);
 }
 
@@ -1103,6 +1143,8 @@ mod tests {
     #[test]
     fn processes_show_their_container() {
         let mut app = app();
+        assert!(!render(&mut app, 200, 50).contains("CONTAINER"));
+        press(&mut app, KeyCode::Esc);
         let screen = render(&mut app, 200, 50);
         let row = screen.lines().find(|line| line.contains("nginx")).unwrap();
         assert!(row.split("nginx").nth(1).unwrap().contains("web"));
