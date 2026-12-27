@@ -242,10 +242,12 @@ pub struct App {
     pub show_stopped: bool,
     /// プロセス一覧とグラフに反映するコンテナ。一覧でカーソルを動かすと追従する。
     pub linked: Option<ContainerKey>,
-    /// 低いペインでの常時表示。操作されていない間は、負荷の高いコンテナを自動で選ぶ。
+    /// 低いペインでの常時表示。
     pub is_dock: bool,
-    /// ユーザーの操作で選んだコンテナか。自動で選んだときはfalse。
+    /// ユーザーの操作で選んだコンテナか。falseの間は、負荷の高いコンテナを自動で選ぶ。
     pub is_pinned: bool,
+    /// 全画面でEscを押し、コンテナに絞らずホスト全体を見ている状態。
+    shows_whole_host: bool,
     auto_linked: Option<Instant>,
     pub top: Option<(ContainerKey, Result<TopTable, String>)>,
     top_requested: Option<Instant>,
@@ -287,6 +289,7 @@ impl App {
             linked: None,
             is_dock: false,
             is_pinned: false,
+            shows_whole_host: false,
             auto_linked: None,
             top: None,
             top_requested: None,
@@ -497,7 +500,7 @@ impl App {
 
     fn drop_missing_link(&mut self) {
         if self.linked.is_some() && self.linked_container().is_none() {
-            self.unlink();
+            self.release_link();
         }
     }
 
@@ -515,6 +518,7 @@ impl App {
         if let Some(key) = self.selected_container().map(|c| c.key.clone()) {
             self.link(Some(key));
             self.is_pinned = true;
+            self.shows_whole_host = false;
         }
     }
 
@@ -524,6 +528,11 @@ impl App {
     }
 
     fn unlink(&mut self) {
+        self.shows_whole_host = !self.is_dock;
+        self.release_link();
+    }
+
+    fn release_link(&mut self) {
         self.link(None);
         self.is_pinned = false;
         self.auto_linked = None;
@@ -534,29 +543,35 @@ impl App {
         if self.is_pinned || self.frozen {
             return;
         }
-        if !self.is_dock {
+        if self.shows_whole_host && !self.is_dock {
             self.link(None);
             return;
         }
-        let busiest = self
-            .visible_containers()
-            .into_iter()
-            .filter(|c| c.is_running())
+        let containers = self.visible_containers();
+        let mut running = containers.iter().filter(|c| c.is_running());
+        let is_warming_up = running.clone().any(|c| c.stats.is_none());
+        let measured = running
+            .clone()
+            .filter(|c| c.stats.is_some())
             .max_by(|a, b| a.cpu().total_cmp(&b.cpu()));
-        let Some(busiest) = busiest else {
+        let Some(busiest) = measured.or_else(|| running.next()) else {
             self.link(None);
             return;
         };
         let current = self.linked_container().filter(|c| c.is_running());
-        let is_settled = self
-            .auto_linked
-            .is_some_and(|at| at.elapsed() < AUTO_LINK_INTERVAL);
-        // 負荷が近いコンテナの間で表示が頻繁に入れ替わらないようにする
+        // 負荷が近いコンテナの間で表示が頻繁に入れ替わらないようにする。
+        // 起動直後は計測値が揃うまで、揃った分だけで選び直し続ける
         let stays = current.is_some_and(|c| {
-            c.key == busiest.key || is_settled || busiest.cpu() < c.cpu() + AUTO_LINK_MARGIN
+            c.key == busiest.key
+                || self.auto_linked.is_some_and(|at| {
+                    at.elapsed() < AUTO_LINK_INTERVAL || busiest.cpu() < c.cpu() + AUTO_LINK_MARGIN
+                })
         });
+        let key = busiest.key.clone();
         if !stays {
-            self.link(Some(busiest.key.clone()));
+            self.link(Some(key));
+            self.auto_linked = (!is_warming_up).then(Instant::now);
+        } else if self.auto_linked.is_none() && !is_warming_up {
             self.auto_linked = Some(Instant::now());
         }
     }
@@ -854,7 +869,8 @@ impl App {
             KeyCode::Char('a') => self.show_stopped = !self.show_stopped,
             KeyCode::Enter => {
                 let key = &self.selected_container()?.key;
-                if self.is_pinned && self.linked.as_ref() == Some(key) {
+                let can_unlink = self.is_pinned || !self.is_dock;
+                if can_unlink && self.linked.as_ref() == Some(key) {
                     self.unlink();
                 } else {
                     self.link_selected();
@@ -1103,19 +1119,56 @@ pub mod tests {
     }
 
     #[test]
+    fn highlighted_container_is_linked_from_the_start() {
+        for is_dock in [false, true] {
+            let mut app = App::new(vec!["local".into()], false);
+            app.set_dock(is_dock);
+            app.on_event(Event::Containers {
+                host: 0,
+                containers: vec![container("a", "running"), container("b", "running")],
+            });
+            assert_eq!(app.linked, Some(key("a")));
+            app.on_event(Event::Stats {
+                key: key("b"),
+                stats: ContainerStats {
+                    cpu: 50.0,
+                    ..Default::default()
+                },
+            });
+            assert_eq!(app.linked, Some(key("b")));
+            assert_eq!(app.selected_container().unwrap().key, key("b"));
+        }
+    }
+
+    #[test]
+    fn whole_host_view_lasts_until_the_cursor_moves() {
+        let mut app = app();
+        press(&mut app, KeyCode::Esc);
+        app.on_event(Event::Stats {
+            key: key("db"),
+            stats: ContainerStats {
+                cpu: 90.0,
+                ..Default::default()
+            },
+        });
+        assert_eq!(app.linked, None);
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.linked, Some(key("web")));
+    }
+
+    #[test]
     fn enter_toggles_the_link_to_the_container_processes() {
         let mut app = app();
         press(&mut app, KeyCode::Enter);
+        assert_eq!(pids(&app), [1, 2, 3]);
+        press(&mut app, KeyCode::Enter);
         assert_eq!(pids(&app), [2]);
         assert_eq!(app.on_tick(), None);
-        press(&mut app, KeyCode::Enter);
-        assert_eq!(pids(&app), [1, 2, 3]);
     }
 
     #[test]
     fn moving_the_cursor_switches_the_linked_container() {
         let mut app = app();
-        assert_eq!(app.linked, None);
         press(&mut app, KeyCode::Down);
         assert_eq!(app.linked, Some(key("db")));
         press(&mut app, KeyCode::Up);
@@ -1128,7 +1181,7 @@ pub mod tests {
     #[test]
     fn linked_container_stays_selected_when_the_order_changes() {
         let mut app = app();
-        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Up);
         app.on_event(Event::Stats {
             key: key("db"),
             stats: ContainerStats {
@@ -1143,7 +1196,7 @@ pub mod tests {
     #[test]
     fn link_survives_a_restart_but_follows_the_filter() {
         let mut app = app();
-        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Up);
         for state in ["exited", "running"] {
             app.on_event(Event::Containers {
                 host: 0,
@@ -1163,12 +1216,17 @@ pub mod tests {
         let mut app = app();
         app.set_dock(true);
         assert_eq!(app.linked, Some(key("web")));
+        let idle = ContainerStats::default();
+        app.on_event(Event::Stats {
+            key: key("db"),
+            stats: idle,
+        });
 
         let busy = |cpu| ContainerStats {
             cpu,
             ..Default::default()
         };
-        app.auto_linked = None;
+        app.auto_linked = Some(Instant::now() - AUTO_LINK_INTERVAL);
         app.on_event(Event::Stats {
             key: key("db"),
             stats: busy(52.0),
@@ -1181,7 +1239,7 @@ pub mod tests {
         assert_eq!(app.linked, Some(key("db")));
 
         press(&mut app, KeyCode::Down);
-        app.auto_linked = None;
+        app.auto_linked = Some(Instant::now() - AUTO_LINK_INTERVAL);
         app.on_event(Event::Stats {
             key: key("db"),
             stats: busy(200.0),
@@ -1191,7 +1249,7 @@ pub mod tests {
         press(&mut app, KeyCode::Esc);
         assert_eq!(app.linked, Some(key("db")));
         app.set_dock(false);
-        assert_eq!(app.linked, None);
+        assert_eq!(app.linked, Some(key("db")));
     }
 
     #[test]
@@ -1200,7 +1258,7 @@ pub mod tests {
         app.set_dock(true);
         app.focus = Panel::Processes;
         press(&mut app, KeyCode::Char('x'));
-        app.auto_linked = None;
+        app.auto_linked = Some(Instant::now() - AUTO_LINK_INTERVAL);
         app.on_event(Event::Stats {
             key: key("db"),
             stats: ContainerStats {
@@ -1264,14 +1322,14 @@ pub mod tests {
     }
 
     #[test]
-    fn link_is_released_when_the_container_is_removed() {
+    fn link_moves_to_another_container_when_it_is_removed() {
         let mut app = app();
-        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Up);
         app.on_event(Event::Containers {
             host: 0,
             containers: vec![container("db", "running")],
         });
-        assert_eq!(app.linked, None);
+        assert_eq!(app.linked, Some(key("db")));
     }
 
     #[test]
@@ -1311,7 +1369,7 @@ pub mod tests {
         let Some(Command::Kill(request)) = press(&mut app, KeyCode::Char('y')) else {
             panic!("kill was not requested");
         };
-        assert_eq!((request.pid, request.start_time), (1, 100));
+        assert_eq!((request.pid, request.start_time), (2, 100));
     }
 
     #[test]
@@ -1331,7 +1389,7 @@ pub mod tests {
         let mut app = app();
         press(&mut app, KeyCode::Char('f'));
         app.on_event(Event::System(Box::default()));
-        assert_eq!(pids(&app), [1, 2, 3]);
+        assert_eq!(pids(&app), [2]);
     }
 
     #[test]

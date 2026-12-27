@@ -456,7 +456,6 @@ mod tests {
         assert!(app.is_dock);
         render(&mut app, 160, 20);
         assert!(!app.is_dock);
-        assert_eq!(app.linked, None);
     }
 
     #[test]
