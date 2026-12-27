@@ -44,6 +44,7 @@ pub struct DiskInfo {
 #[derive(Clone, Debug, Default)]
 pub struct ProcessInfo {
     pub pid: u32,
+    pub parent: u32,
     pub start_time: u64,
     pub name: String,
     pub command: String,
@@ -233,6 +234,7 @@ impl Collector {
         let io = process.disk_usage();
         ProcessInfo {
             pid: process.pid().as_u32(),
+            parent: process.parent().map_or(0, Pid::as_u32),
             start_time: process.start_time(),
             summary: command::summarize(&args),
             command: args.join(" "),

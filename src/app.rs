@@ -1,6 +1,7 @@
 use std::{
     cmp::Ordering,
     collections::{HashMap, VecDeque},
+    ops::Deref,
     time::{Duration, Instant},
 };
 
@@ -12,6 +13,7 @@ use crate::{
     event::{Event, TopTable},
     system::{KillRequest, KillSignal, ProcessInfo, SystemSnapshot},
     table::Selection,
+    tree,
 };
 
 pub const MAX_WINDOW: u64 = 600;
@@ -89,6 +91,20 @@ impl<K> ListState<K> {
             sort: Sort::new(SortBy::Cpu),
             filter: String::new(),
         }
+    }
+}
+
+/// プロセス一覧の1行。`prefix`はツリー表示の罫線。
+pub struct ProcessRow<'a> {
+    pub prefix: String,
+    pub process: &'a ProcessInfo,
+}
+
+impl Deref for ProcessRow<'_> {
+    type Target = ProcessInfo;
+
+    fn deref(&self) -> &ProcessInfo {
+        self.process
     }
 }
 
@@ -248,6 +264,8 @@ pub struct App {
     pub container_list: ListState<ContainerKey>,
     pub process_list: ListState<u32>,
     pub show_stopped: bool,
+    /// プロセス一覧を親子関係のツリーで表示する。
+    pub is_tree: bool,
     /// プロセス一覧とグラフに反映するコンテナ。一覧でカーソルを動かすと追従する。
     pub linked: Option<ContainerKey>,
     /// 低いペインでの常時表示。
@@ -294,6 +312,7 @@ impl App {
             container_list: ListState::new(),
             process_list: ListState::new(),
             show_stopped,
+            is_tree: false,
             linked: None,
             is_dock: false,
             is_pinned: false,
@@ -382,30 +401,73 @@ impl App {
         rows
     }
 
-    pub fn visible_processes(&self) -> Vec<&ProcessInfo> {
+    pub fn visible_processes(&self) -> Vec<ProcessRow<'_>> {
         let list = &self.process_list;
         let linked = self.linked.as_ref().map(|key| key.id.as_str());
-        let mut rows: Vec<_> = self
+        let in_scope = self
             .system
             .iter()
             .flat_map(|s| &s.processes)
-            .filter(|p| linked.is_none() || p.container_id.as_deref() == linked)
-            .filter(|p| {
-                contains(&p.command, &list.filter)
-                    || contains(&p.name, &list.filter)
-                    || p.pid.to_string() == list.filter
-            })
+            .filter(|p| linked.is_none() || p.container_id.as_deref() == linked);
+        let is_match = |p: &&ProcessInfo| {
+            contains(&p.command, &list.filter)
+                || contains(&p.name, &list.filter)
+                || p.pid.to_string() == list.filter
+        };
+        if !self.is_tree {
+            let mut rows: Vec<_> = in_scope.filter(is_match).collect();
+            rows.sort_by(|a, b| self.compare_processes((a, a.cpu, a.mem), (b, b.cpu, b.mem)));
+            return rows
+                .into_iter()
+                .map(|process| ProcessRow {
+                    prefix: String::new(),
+                    process,
+                })
+                .collect();
+        }
+
+        // 絞り込みに一致した行がどこから起動されたか分かるように、祖先も残す。
+        // 負荷の高い枝を上に出すため、並び替えには子孫を含めた合計を使う
+        let by_pid: HashMap<_, _> = in_scope.map(|p| (p.pid, p)).collect();
+        let mut totals: HashMap<u32, (f64, u64)> = HashMap::new();
+        for process in by_pid.values().copied().filter(is_match) {
+            let mut current = Some(process);
+            for _ in 0..by_pid.len() {
+                let Some(ancestor) = current else { break };
+                let total = totals.entry(ancestor.pid).or_default();
+                total.0 += process.cpu;
+                total.1 += process.mem;
+                current = by_pid.get(&ancestor.parent).copied();
+            }
+        }
+        let mut rows: Vec<_> = totals
+            .iter()
+            .map(|(pid, (cpu, mem))| (by_pid[pid], *cpu, *mem))
             .collect();
-        rows.sort_by(|a, b| {
-            let ordering = match list.sort.by {
-                SortBy::Cpu => a.cpu.total_cmp(&b.cpu),
-                SortBy::Memory => a.mem.cmp(&b.mem),
-                SortBy::Name => a.summary.cmp(&b.summary),
-                SortBy::Pid | SortBy::Uptime => a.pid.cmp(&b.pid),
-            };
-            list.sort.apply(ordering).then_with(|| a.pid.cmp(&b.pid))
-        });
-        rows
+        rows.sort_by(|a, b| self.compare_processes(*a, *b));
+        let nodes: Vec<_> = rows.iter().map(|(p, ..)| (p.pid, p.parent)).collect();
+        tree::arrange(&nodes)
+            .into_iter()
+            .map(|(index, prefix)| ProcessRow {
+                prefix,
+                process: rows[index].0,
+            })
+            .collect()
+    }
+
+    fn compare_processes(
+        &self,
+        (a, a_cpu, a_mem): (&ProcessInfo, f64, u64),
+        (b, b_cpu, b_mem): (&ProcessInfo, f64, u64),
+    ) -> Ordering {
+        let sort = &self.process_list.sort;
+        let ordering = match sort.by {
+            SortBy::Cpu => a_cpu.total_cmp(&b_cpu),
+            SortBy::Memory => a_mem.cmp(&b_mem),
+            SortBy::Name => a.summary.cmp(&b.summary),
+            SortBy::Pid | SortBy::Uptime => a.pid.cmp(&b.pid),
+        };
+        sort.apply(ordering).then_with(|| a.pid.cmp(&b.pid))
     }
 
     /// コンテナのプロセスがホストから見えないとき（Docker DesktopのVMやリモートホスト）に、
@@ -607,10 +669,40 @@ impl App {
         }
     }
 
-    pub fn filtered_top<'a>(&self, top: &'a TopTable) -> Vec<&'a Vec<String>> {
-        top.rows
+    /// 表示する行と、ツリー表示の罫線。
+    pub fn filtered_top<'a>(&self, top: &'a TopTable) -> Vec<(String, &'a Vec<String>)> {
+        let is_match = |row: &Vec<String>| contains(&row.join(" "), &self.process_list.filter);
+        let number = |row: &Vec<String>, title| {
+            let column = top.titles.iter().position(|t| t == title)?;
+            row.get(column)?.parse::<u32>().ok()
+        };
+        let nodes: Option<Vec<_>> = top
+            .rows
             .iter()
-            .filter(|row| contains(&row.join(" "), &self.process_list.filter))
+            .map(|row| Some((number(row, "PID")?, number(row, "PPID")?)))
+            .collect();
+        let Some(nodes) = nodes.filter(|_| self.is_tree) else {
+            let rows = top.rows.iter().filter(|row| is_match(row));
+            return rows.map(|row| (String::new(), row)).collect();
+        };
+        let mut is_shown: Vec<_> = top.rows.iter().map(is_match).collect();
+        for mut index in 0..nodes.len() {
+            while is_shown[index] {
+                let parent = nodes.iter().position(|(pid, _)| *pid == nodes[index].1);
+                match parent.filter(|parent| !is_shown[*parent]) {
+                    Some(parent) => {
+                        is_shown[parent] = true;
+                        index = parent;
+                    }
+                    None => break,
+                }
+            }
+        }
+        let shown: Vec<_> = (0..nodes.len()).filter(|index| is_shown[*index]).collect();
+        let nodes: Vec<_> = shown.iter().map(|index| nodes[*index]).collect();
+        tree::arrange(&nodes)
+            .into_iter()
+            .map(|(index, prefix)| (prefix, &top.rows[shown[index]]))
             .collect()
     }
 
@@ -771,6 +863,7 @@ impl App {
             KeyCode::BackTab => self.cycle_focus(-1),
             KeyCode::Char('e') => self.expanded = !self.expanded,
             KeyCode::Char('f') => self.frozen = !self.frozen,
+            KeyCode::Char('t') => self.is_tree = !self.is_tree,
             KeyCode::Char('+' | '=') => self.window = (self.window / 2).max(MIN_WINDOW),
             KeyCode::Char('-') => self.window = (self.window * 2).min(MAX_WINDOW),
             KeyCode::Esc => self.back(),
@@ -958,7 +1051,7 @@ impl App {
         self.pin();
         let index = self.process_list.selection.index();
         let details = match self.top_fallback() {
-            Some(Ok(top)) => self.filtered_top(top).get(index).map(|row| {
+            Some(Ok(top)) => self.filtered_top(top).get(index).map(|(_, row)| {
                 let pid = top.titles.iter().position(|title| title == "PID");
                 let pid = pid.and_then(|column| row.get(column));
                 let command = row.last().cloned().unwrap_or_default();
@@ -983,7 +1076,11 @@ impl App {
             return;
         }
         let index = self.process_list.selection.index();
-        let Some(process) = self.visible_processes().get(index).copied().cloned() else {
+        let Some(process) = self
+            .visible_processes()
+            .get(index)
+            .map(|p| p.process.clone())
+        else {
             return;
         };
         self.modal = Some(Modal::Confirm {
@@ -1022,12 +1119,12 @@ impl App {
             return;
         }
         self.focus = panel;
-        let border = if self.is_dock { 0 } else { 1 };
-        let first_row = area.y + border + 1;
+        // 常時表示では、見出しを枠線の上に重ねている
+        let first_row = area.y + if self.is_dock { 1 } else { 2 };
         let Some(row) = mouse.row.checked_sub(first_row) else {
             return;
         };
-        if mouse.row + border < area.bottom() {
+        if mouse.row + 1 < area.bottom() {
             let index = self.first_rows.get(&panel).copied().unwrap_or(0) + row as usize;
             match panel {
                 Panel::Containers => {
@@ -1344,6 +1441,63 @@ pub mod tests {
         press(&mut app, KeyCode::Esc);
         assert!(app.modal.is_none());
         assert!(app.linked.is_some());
+    }
+
+    fn tree_app() -> App {
+        let mut app = app();
+        press(&mut app, KeyCode::Esc);
+        app.focus = Panel::Processes;
+        let child = |pid, parent, name, cpu| ProcessInfo {
+            parent,
+            cpu,
+            ..process(pid, name, None)
+        };
+        app.system.as_mut().unwrap().processes = vec![
+            child(1, 0, "init", 0.0),
+            child(2, 1, "idle", 5.0),
+            child(3, 1, "shell", 0.0),
+            child(4, 3, "build", 90.0),
+        ];
+        app
+    }
+
+    #[test]
+    fn tree_puts_the_busiest_branch_first() {
+        let mut app = tree_app();
+        assert_eq!(pids(&app), [4, 2, 1, 3]);
+        press(&mut app, KeyCode::Char('t'));
+        assert_eq!(pids(&app), [1, 3, 4, 2]);
+        let prefixes: Vec<_> = app
+            .visible_processes()
+            .into_iter()
+            .map(|row| row.prefix)
+            .collect();
+        assert_eq!(prefixes, ["", "├ ", "│ └ ", "└ "]);
+    }
+
+    #[test]
+    fn filtered_tree_keeps_the_ancestors() {
+        let mut app = tree_app();
+        app.is_tree = true;
+        app.process_list.filter = "build".into();
+        assert_eq!(pids(&app), [1, 3, 4]);
+
+        let row =
+            |pid: &str, parent: &str, name: &str| vec![pid.into(), parent.into(), name.into()];
+        let top = TopTable {
+            titles: ["PID", "PPID", "COMMAND"].map(String::from).into(),
+            rows: vec![
+                row("4", "3", "build"),
+                row("2", "3", "idle"),
+                row("3", "99", "sh"),
+            ],
+        };
+        let shown: Vec<_> = app
+            .filtered_top(&top)
+            .into_iter()
+            .map(|(prefix, row)| format!("{prefix}{}", row[2]))
+            .collect();
+        assert_eq!(shown, ["sh", "└ build"]);
     }
 
     #[test]

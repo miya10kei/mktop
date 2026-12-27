@@ -6,7 +6,7 @@ use ansi_to_tui::IntoText;
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
-    style::{Color, Modifier, Style, Stylize},
+    style::{Color, Style, Stylize},
     symbols::Marker,
     text::{Line, Span},
     widgets::{
@@ -16,7 +16,7 @@ use ratatui::{
 };
 
 use crate::{
-    app::{App, Container, HostStatus, LogView, Modal, Panel, Sample, Sort, SortBy},
+    app::{App, Container, HostStatus, LogView, Modal, Panel, ProcessRow, Sample, Sort, SortBy},
     command,
     event::TopTable,
     format::{bytes, duration, rate},
@@ -36,7 +36,7 @@ const CORE_COLORS: [Color; 6] = [
 ];
 const PID_WIDTH: u16 = 8;
 const SIDE_BY_SIDE_WIDTH: u16 = 150;
-const HELP: [(&str, &str); 26] = [
+const HELP: [(&str, &str); 27] = [
     ("", "General"),
     ("Tab / Shift+Tab", "move focus"),
     ("e", "expand the focused panel"),
@@ -59,6 +59,7 @@ const HELP: [(&str, &str); 26] = [
     ("u", "sort by creation time"),
     ("", "Processes"),
     ("Enter", "show the full command"),
+    ("t", "tree view"),
     ("x", "send SIGTERM"),
     ("X", "send SIGKILL"),
     ("p", "sort by PID"),
@@ -276,6 +277,7 @@ fn draw_footer(frame: &mut Frame, app: &mut App, area: Rect) {
                 ("?", "help"),
                 ("Tab", "focus"),
                 ("Enter", "full command"),
+                ("t", "tree"),
                 ("x/X", "term/kill"),
                 ("/", "filter"),
                 ("c/m/n/p", "sort"),
@@ -546,7 +548,12 @@ fn header_cell(label: &str, sort: Sort, by: Option<SortBy>, right: bool) -> Cell
         }
         _ => label.to_string(),
     };
-    let line = Line::from(text);
+    header_text(text, right)
+}
+
+/// 常時表示では枠線に重ねるため、セル全体ではなく文字だけに色を付ける。
+fn header_text(text: String, right: bool) -> Cell<'static> {
+    let line = Line::from(text.fg(ACCENT).bold());
     Cell::new(if right { line.right_aligned() } else { line })
 }
 
@@ -582,8 +589,7 @@ fn draw_table<T>(
         shown
             .iter()
             .map(|c| header_cell(c.label, sort, c.sort, c.right)),
-    )
-    .style(Style::new().fg(ACCENT).add_modifier(Modifier::BOLD));
+    );
     let body = rows
         .iter()
         .map(|row| Row::new(shown.iter().map(|c| (c.cell)(app, row))));
@@ -755,7 +761,14 @@ fn filter_label(filter: &str) -> Option<Span<'static>> {
     (!filter.is_empty()).then(|| format!("/{filter} ").fg(Color::Yellow))
 }
 
-fn process_columns() -> Vec<Column<crate::system::ProcessInfo>> {
+fn command_cell(prefix: &str, summary: String) -> Cell<'static> {
+    Cell::new(Line::from(vec![
+        prefix.to_string().fg(MUTED),
+        summary.into(),
+    ]))
+}
+
+fn process_columns<'a>() -> Vec<Column<ProcessRow<'a>>> {
     vec![
         Column {
             label: "PID",
@@ -771,7 +784,7 @@ fn process_columns() -> Vec<Column<crate::system::ProcessInfo>> {
             sort: Some(SortBy::Name),
             right: false,
             min_width: 0,
-            cell: |_, p| Cell::new(p.summary.clone()),
+            cell: |_, p| command_cell(&p.prefix, p.summary.clone()),
         },
         Column {
             label: "CPU%",
@@ -835,6 +848,9 @@ fn draw_processes(frame: &mut Frame, app: &mut App, area: Rect) {
     if let Some(container) = app.linked_container() {
         title.push(format!("in {} ", container.summary.name).fg(LINKED));
     }
+    if app.is_tree {
+        title.push("tree ".fg(MUTED));
+    }
     title.extend(filter_label(&app.process_list.filter));
     let selected = app.process_list.selection.index();
 
@@ -866,6 +882,7 @@ fn draw_processes(frame: &mut Frame, app: &mut App, area: Rect) {
             let mut columns = process_columns();
             // 絞り込み中はどの行も同じコンテナなので、コマンドに幅を譲る
             columns.retain(|c| c.label != "CONTAINER" || app.linked.is_none());
+            let rows: Vec<_> = rows.iter().collect();
             draw_table(frame, app, area, block, &columns, &rows, list)
         }
     };
@@ -883,7 +900,11 @@ fn draw_top(
     let height = block.inner(area).height;
     let rows = app.filtered_top(top);
     let command = top.titles.len().saturating_sub(1);
-    let is_shown = |title: &str| !app.is_dock || matches!(title, "%CPU" | "MEM" | "TIME");
+    let is_shown = |title: &str| match title {
+        "PPID" => false,
+        "%CPU" | "MEM" | "TIME" => true,
+        _ => !app.is_dock,
+    };
     let pid = top.titles.iter().position(|title| title == "PID");
     let others = (0..command).filter(|i| Some(*i) != pid && is_shown(&top.titles[*i]));
     let columns: Vec<_> = pid.into_iter().chain([command]).chain(others).collect();
@@ -893,7 +914,7 @@ fn draw_top(
         }
         let cells = rows
             .iter()
-            .filter_map(|row| row.get(*column))
+            .filter_map(|(_, row)| row.get(*column))
             .chain(top.titles.get(*column));
         let width = cells.map(|cell| cell.chars().count()).max().unwrap_or(0) as u16;
         Constraint::Length(if Some(*column) == pid {
@@ -902,27 +923,23 @@ fn draw_top(
             width
         })
     });
-    let cell = |row: &[String], column: usize| {
-        let text = row.get(column).cloned().unwrap_or_default();
-        if column == command {
-            Cell::new(text)
-        } else {
-            right(text)
-        }
-    };
-    let body = rows.iter().map(|row| {
+    let text = |row: &[String], column: usize| row.get(column).cloned().unwrap_or_default();
+    let body = rows.iter().map(|(prefix, row)| {
         Row::new(columns.iter().map(|column| {
             if *column == command {
-                let line = row.last().map(String::as_str).unwrap_or_default();
-                Cell::new(command::summarize_line(line))
+                command_cell(prefix, command::summarize_line(&text(row, command)))
             } else {
-                cell(row, *column)
+                right(text(row, *column))
             }
         }))
     });
-    let header = Row::new(columns.iter().map(|column| cell(&top.titles, *column)));
+    let header = Row::new(
+        columns
+            .iter()
+            .map(|column| header_text(text(&top.titles, *column), *column != command)),
+    );
     let table = Table::new(body, widths)
-        .header(header.style(Style::new().fg(ACCENT).bold()))
+        .header(header)
         .row_highlight_style(Style::new().bg(SELECTED))
         .block(block);
     let mut state = centered_state(rows.len(), selected, height);

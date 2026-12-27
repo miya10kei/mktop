@@ -5,6 +5,7 @@ mod event;
 mod format;
 mod system;
 mod table;
+mod tree;
 mod ui;
 
 use std::{
@@ -50,6 +51,10 @@ struct Cli {
     #[arg(long)]
     no_docker: bool,
 
+    /// プロセスを親子関係のツリーで表示する
+    #[arg(short, long)]
+    tree: bool,
+
     /// ホストの更新間隔（ミリ秒、250以上）
     #[arg(short, long, default_value_t = 1000, value_parser = clap::value_parser!(u64).range(250..))]
     interval: u64,
@@ -69,7 +74,8 @@ async fn main() -> Result<()> {
     let system_events = events_tx.clone();
     std::thread::spawn(move || system::run(interval, kill_rx, system_events));
     let hub = DockerHub::spawn(&hosts, events_tx);
-    let app = App::new(hosts, cli.all);
+    let mut app = App::new(hosts, cli.all);
+    app.is_tree = cli.tree;
 
     let terminal = ratatui::init();
     let restore_terminal = std::panic::take_hook();
