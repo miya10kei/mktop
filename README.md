@@ -24,11 +24,10 @@ mise use -g github:miya10kei/mktop
 
 対応環境はLinux（x86_64・arm64）とmacOS（arm64）。同じバイナリを[Releases](https://github.com/miya10kei/mktop/releases)からも取得できる。
 
-`minimum_release_age`を設定していると、公開直後の版は対象にならない。すぐに使う場合は、mktopだけ対象から外す。
+miseは、公開から一定時間（既定は24時間、`minimum_release_age`で変更可）が過ぎるまで新しい版を選ばない。公開直後に使う場合は、mktopだけ対象から外す。
 
-```toml
-[tools]
-"github:miya10kei/mktop" = { version = "latest", minimum_release_age = "0s" }
+```sh
+mise use -g 'github:miya10kei/mktop[minimum_release_age=0s]'
 ```
 
 ソースからビルドするには、Rust 1.98以降とCコンパイラ（リンクに使う）が必要。
