@@ -535,7 +535,7 @@ impl CpuTimes {
         let (at, times) = self.0.front()?;
         let elapsed = now.duration_since(*at);
         let used = time.checked_sub(*times.get(pid)?)?;
-        (elapsed >= CPU_WINDOW).then(|| used as f64 / elapsed.as_secs_f64() * 100.0)
+        (elapsed >= CPU_WINDOW).then_some(used as f64 / elapsed.as_secs_f64() * 100.0)
     }
 }
 
