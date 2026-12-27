@@ -1,0 +1,21 @@
+[package]
+name = "mktop"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+description = "ホストとDockerコンテナを1画面で監視するTUIシステムモニター"
+
+[dependencies]
+ansi-to-tui = "9"
+anyhow = "1"
+bollard = { version = "0.22", features = ["ssh"] }
+clap = { version = "4", features = ["derive"] }
+crossterm = { version = "0.29", features = ["event-stream"] }
+futures-util = "0.3"
+ratatui = "0.30"
+sysinfo = "0.40"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+
+[profile.release]
+lto = "thin"
+strip = true
