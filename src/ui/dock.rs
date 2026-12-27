@@ -8,8 +8,6 @@ use crate::docker::ContainerStats;
 const MAX_HEIGHT: u16 = 19;
 const MIN_WIDTH: u16 = 50;
 const STRIP_HEIGHT: u16 = 2;
-const HOST_WIDTH: u16 = 39;
-const NARROW_HOST_WIDTH: u16 = 25;
 const THREE_COLUMNS_WIDTH: u16 = 110;
 const HISTORY_WIDTH: u16 = 14;
 const STRIP_GRAPH_WIDTH: usize = 14;
@@ -65,24 +63,18 @@ fn draw_columns(frame: &mut Frame, app: &mut App, area: Rect) {
     if app.expanded {
         app.areas = vec![(app.focus, area)];
     } else {
-        let has_three = area.width >= THREE_COLUMNS_WIDTH;
-        let host_width = if has_three {
-            HOST_WIDTH
-        } else {
-            NARROW_HOST_WIDTH
-        };
-        let [lists, host] =
-            Layout::horizontal([Constraint::Min(0), Constraint::Length(host_width)]).areas(area);
-        draw_host(frame, app, host);
-        app.areas = if has_three && app.has_docker() {
-            let [containers, processes] =
-                Layout::horizontal([Constraint::Percentage(54), Constraint::Min(0)]).areas(lists);
+        app.areas = if area.width >= THREE_COLUMNS_WIDTH && app.has_docker() {
+            let [containers, processes, host] =
+                Layout::horizontal([Constraint::Ratio(1, 3); 3]).areas(area);
+            draw_host(frame, app, host);
             vec![
                 (Panel::Containers, containers),
                 (Panel::Processes, processes),
             ]
         } else {
-            vec![(app.focus, lists)]
+            let [list, host] = Layout::horizontal([Constraint::Ratio(1, 2); 2]).areas(area);
+            draw_host(frame, app, host);
+            vec![(app.focus, list)]
         };
     }
     for (panel, area) in app.areas.clone() {
@@ -519,6 +511,16 @@ mod tests {
         assert!(find("web") < find("nginx"));
         assert!(find("nginx") < find("CPU"));
         assert!(screen[0].contains("╭NAME") && screen[5].contains("╰"));
+    }
+
+    #[test]
+    fn columns_have_the_same_width() {
+        let mut app = app();
+        for (width, expected) in [(150, vec![50, 50]), (90, vec![45])] {
+            render(&mut app, width, 8);
+            let widths: Vec<_> = app.areas.iter().map(|(_, area)| area.width).collect();
+            assert_eq!(widths, expected);
+        }
     }
 
     #[test]

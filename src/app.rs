@@ -465,7 +465,8 @@ impl App {
             SortBy::Cpu => a_cpu.total_cmp(&b_cpu),
             SortBy::Memory => a_mem.cmp(&b_mem),
             SortBy::Name => a.summary.cmp(&b.summary),
-            SortBy::Pid | SortBy::Uptime => a.pid.cmp(&b.pid),
+            SortBy::Pid => a.pid.cmp(&b.pid),
+            SortBy::Uptime => a.uptime.cmp(&b.uptime),
         };
         sort.apply(ordering).then_with(|| a.pid.cmp(&b.pid))
     }
@@ -1039,6 +1040,7 @@ impl App {
             KeyCode::Char('m') => self.process_list.sort.choose(SortBy::Memory),
             KeyCode::Char('n') => self.process_list.sort.choose(SortBy::Name),
             KeyCode::Char('p') => self.process_list.sort.choose(SortBy::Pid),
+            KeyCode::Char('u') => self.process_list.sort.choose(SortBy::Uptime),
             KeyCode::Enter => self.show_process(),
             KeyCode::Char('x') => self.request_kill(KillSignal::Term),
             KeyCode::Char('X') => self.request_kill(KillSignal::Kill),
