@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    ops::ControlFlow,
     sync::{
         Arc, RwLock,
         atomic::{AtomicUsize, Ordering},
@@ -11,13 +12,15 @@ use anyhow::{Context, Result};
 use bollard::{
     Docker,
     container::LogOutput,
-    models::{ContainerStatsResponse, ContainerSummary as ApiContainer},
+    models::{
+        ContainerCpuStats, ContainerStatsResponse, ContainerSummary as ApiContainer, EventMessage,
+    },
     query_parameters::{
-        ListContainersOptionsBuilder, LogsOptionsBuilder, RemoveContainerOptionsBuilder,
-        StatsOptionsBuilder, TopOptionsBuilder,
+        EventsOptionsBuilder, ListContainersOptionsBuilder, LogsOptionsBuilder,
+        RemoveContainerOptionsBuilder, StatsOptionsBuilder, TopOptionsBuilder,
     },
 };
-use futures_util::StreamExt;
+use futures_util::{FutureExt, Stream, StreamExt, stream::BoxStream};
 use tokio::{
     sync::mpsc::Sender,
     task::JoinHandle,
@@ -26,7 +29,11 @@ use tokio::{
 
 use crate::event::{Event, TopTable};
 
-const POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// 一覧は変更の通知を受けて取り直す。稼働時間の表示と通知の漏れのために、定期的にも取得する。
+const LIST_INTERVAL: Duration = Duration::from_secs(30);
+/// 続けて届く通知を、1回の取得にまとめる時間。
+const CHANGE_DELAY: Duration = Duration::from_millis(500);
+const STATS_INTERVAL: Duration = Duration::from_secs(3);
 const RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const LIST_TIMEOUT: Duration = Duration::from_secs(10);
 const LOG_TAIL: &str = "500";
@@ -113,6 +120,13 @@ impl DockerHost {
         Ok(client)
     }
 
+    /// SSH接続では、要求のたびに接続先でプロセスが起動する。
+    fn is_ssh(&self) -> bool {
+        let is_ssh = |host: &str| host.starts_with("ssh://");
+        is_ssh(&self.spec)
+            || self.spec == "local" && std::env::var("DOCKER_HOST").is_ok_and(|h| is_ssh(&h))
+    }
+
     fn disconnect(&self) {
         *self.client.write().unwrap() = None;
     }
@@ -189,8 +203,9 @@ impl DockerHub {
 
 async fn monitor(index: usize, host: Arc<DockerHost>, events: Sender<Event>) {
     let mut streams: HashMap<String, JoinHandle<()>> = HashMap::new();
+    let mut changes = None;
     loop {
-        let wait = match list(&host).await {
+        match list(&host).await {
             Ok((client, containers)) => {
                 streams.retain(|id, task| {
                     let running = containers
@@ -207,7 +222,12 @@ async fn monitor(index: usize, host: Arc<DockerHost>, events: Sender<Event>) {
                             host: index,
                             id: container.id.clone(),
                         };
-                        tokio::spawn(stream_stats(client.clone(), key, events.clone()))
+                        let samples = if host.is_ssh() {
+                            stream_samples(&client, &key.id)
+                        } else {
+                            poll_samples(client.clone(), key.id.clone())
+                        };
+                        tokio::spawn(watch_stats(samples, key, events.clone()))
                     });
                 }
                 let event = Event::Containers {
@@ -217,10 +237,15 @@ async fn monitor(index: usize, host: Arc<DockerHost>, events: Sender<Event>) {
                 if events.send(event).await.is_err() {
                     return;
                 }
-                POLL_INTERVAL
+                let stream = changes.get_or_insert_with(|| container_changes(&client));
+                if wait_for_change(stream).await.is_break() {
+                    changes = None;
+                    sleep(RETRY_INTERVAL).await;
+                }
             }
             Err(error) => {
                 host.disconnect();
+                changes = None;
                 streams.drain().for_each(|(_, task)| task.abort());
                 let event = Event::HostDown {
                     host: index,
@@ -229,11 +254,45 @@ async fn monitor(index: usize, host: Arc<DockerHost>, events: Sender<Event>) {
                 if events.send(event).await.is_err() {
                     return;
                 }
-                RETRY_INTERVAL
+                sleep(RETRY_INTERVAL).await;
             }
-        };
-        sleep(wait).await;
+        }
     }
+}
+
+/// 一覧の表示に影響する変更だけを流す。`exec`や`top`は、監視自体やヘルスチェックでも発生する。
+fn container_changes(client: &Docker) -> BoxStream<'static, ()> {
+    let filters = HashMap::from([("type", vec!["container"])]);
+    let options = EventsOptionsBuilder::new().filters(&filters).build();
+    client
+        .events(Some(options))
+        .take_while(|event| std::future::ready(event.is_ok()))
+        .filter_map(|event| std::future::ready(event.ok().filter(changes_list).map(|_| ())))
+        .boxed()
+}
+
+fn changes_list(event: &EventMessage) -> bool {
+    let action = event.action.as_deref().unwrap_or_default();
+    matches!(
+        action,
+        "create" | "start" | "die" | "destroy" | "pause" | "unpause" | "rename"
+    ) || action.starts_with("health_status")
+}
+
+/// 一覧を取り直す時期まで待つ。通知が途切れたときは`Break`を返す。
+async fn wait_for_change(changes: &mut (impl Stream<Item = ()> + Unpin)) -> ControlFlow<()> {
+    match timeout(LIST_INTERVAL, changes.next()).await {
+        Err(_) => return ControlFlow::Continue(()),
+        Ok(None) => return ControlFlow::Break(()),
+        Ok(Some(())) => {}
+    }
+    sleep(CHANGE_DELAY).await;
+    while let Some(change) = changes.next().now_or_never() {
+        if change.is_none() {
+            return ControlFlow::Break(());
+        }
+    }
+    ControlFlow::Continue(())
 }
 
 async fn list(host: &DockerHost) -> Result<(Docker, Vec<ContainerSummary>)> {
@@ -263,16 +322,51 @@ fn summarize(container: ApiContainer) -> Option<ContainerSummary> {
     })
 }
 
-async fn stream_stats(client: Docker, key: ContainerKey, events: Sender<Event>) {
+fn stream_samples(client: &Docker, id: &str) -> BoxStream<'static, ContainerStatsResponse> {
     let options = StatsOptionsBuilder::new().stream(true).build();
-    let mut stream = std::pin::pin!(client.stats(&key.id, Some(options)));
-    let mut previous: Option<(Instant, IoTotals)> = None;
-    while let Some(Ok(response)) = stream.next().await {
+    client
+        .stats(id, Some(options))
+        .take_while(|response| std::future::ready(response.is_ok()))
+        .filter_map(|response| std::future::ready(response.ok()))
+        .boxed()
+}
+
+fn poll_samples(client: Docker, id: String) -> BoxStream<'static, ContainerStatsResponse> {
+    let options = StatsOptionsBuilder::new()
+        .stream(false)
+        .one_shot(true)
+        .build();
+    futures_util::stream::unfold(0, move |count| {
+        let (client, id, options) = (client.clone(), id.clone(), options.clone());
+        async move {
+            match count {
+                0 => {}
+                // 使用率は2回目の取得で決まるため、最初の表示を待たせない
+                1 => sleep(Duration::from_secs(1)).await,
+                _ => sleep(STATS_INTERVAL).await,
+            }
+            let response = client.stats(&id, Some(options)).next().await;
+            Some((response.and_then(|r| r.ok()), count + 1))
+        }
+    })
+    .filter_map(std::future::ready)
+    .boxed()
+}
+
+async fn watch_stats(
+    mut samples: BoxStream<'static, ContainerStatsResponse>,
+    key: ContainerKey,
+    events: Sender<Event>,
+) {
+    let mut previous: Option<(Instant, ContainerCpuStats, IoTotals)> = None;
+    while let Some(response) = samples.next().await {
         let now = Instant::now();
         let totals = IoTotals::from(&response);
-        let elapsed = previous.map(|(at, old)| ((now - at).as_secs_f64(), old));
-        previous = Some((now, totals));
-        let Some(stats) = compute_stats(&response, totals, elapsed) else {
+        let stats = previous.as_ref().and_then(|(at, cpu, io)| {
+            compute_stats(&response, cpu, totals, ((now - *at).as_secs_f64(), *io))
+        });
+        previous = response.cpu_stats.map(|cpu| (now, cpu, totals));
+        let Some(stats) = stats else {
             continue;
         };
         let key = key.clone();
@@ -315,15 +409,12 @@ impl From<&ContainerStatsResponse> for IoTotals {
 
 fn compute_stats(
     response: &ContainerStatsResponse,
+    precpu: &ContainerCpuStats,
     totals: IoTotals,
-    previous: Option<(f64, IoTotals)>,
+    (secs, previous): (f64, IoTotals),
 ) -> Option<ContainerStats> {
     let cpu = response.cpu_stats.as_ref()?;
-    let precpu = response.precpu_stats.as_ref()?;
-    let usage = |stats: &bollard::models::ContainerCpuStats| {
-        stats.cpu_usage.as_ref().and_then(|u| u.total_usage)
-    };
-    // 最初の応答は前回値を持たず、計算すると起動からの平均になってしまう
+    let usage = |stats: &ContainerCpuStats| stats.cpu_usage.as_ref().and_then(|u| u.total_usage);
     let system_delta = cpu
         .system_cpu_usage?
         .checked_sub(precpu.system_cpu_usage.filter(|v| *v > 0)?)
@@ -345,11 +436,8 @@ fn compute_stats(
         .unwrap_or(0)
         .saturating_sub(cache);
 
-    let rate = |select: fn(&IoTotals) -> u64| match &previous {
-        Some((secs, old)) if *secs > 0.0 => {
-            select(&totals).saturating_sub(select(old)) as f64 / secs
-        }
-        _ => 0.0,
+    let rate = |select: fn(&IoTotals) -> u64| {
+        select(&totals).saturating_sub(select(&previous)) as f64 / secs.max(f64::EPSILON)
     };
     Some(ContainerStats {
         cpu: cpu_delta as f64 / system_delta as f64 * online_cpus as f64 * 100.0,
@@ -383,8 +471,8 @@ async fn perform(host: &DockerHost, id: &str, action: ContainerAction) -> Result
 
 /// 使える`ps`の書式はDockerホストのOSで違う（Rancher DesktopのVMはBusyBox）ため、詳しい順に試す。
 const PS_FORMATS: [Option<&str>; 3] = [
-    Some("-eo pid,pcpu,rss,args --sort=-pcpu"),
-    Some("-o pid,rss,args"),
+    Some("-eo pid,ppid,pcpu,rss,args --sort=-pcpu"),
+    Some("-o pid,ppid,rss,args"),
     None,
 ];
 
@@ -514,7 +602,6 @@ mod tests {
     fn response() -> ContainerStatsResponse {
         ContainerStatsResponse {
             cpu_stats: cpu(300, Some(2_000)),
-            precpu_stats: cpu(100, Some(1_000)),
             memory_stats: Some(ContainerMemoryStats {
                 usage: Some(1_000),
                 limit: Some(4_000),
@@ -540,7 +627,13 @@ mod tests {
             rx: 100,
             ..Default::default()
         };
-        let stats = compute_stats(&response, totals, Some((2.0, previous))).unwrap();
+        let stats = compute_stats(
+            &response,
+            &cpu(100, Some(1_000)).unwrap(),
+            totals,
+            (2.0, previous),
+        )
+        .unwrap();
         assert!((stats.cpu - 80.0).abs() < 1e-9);
         assert_eq!(stats.mem, 600);
         assert_eq!(stats.net_rx, 200.0);
@@ -581,10 +674,26 @@ mod tests {
     }
 
     #[test]
-    fn first_response_without_previous_cpu_is_skipped() {
+    fn stopped_container_has_no_stats() {
         let mut response = response();
-        response.precpu_stats = cpu(0, None);
-        assert_eq!(compute_stats(&response, IoTotals::default(), None), None);
+        response.cpu_stats = cpu(0, None);
+        let precpu = cpu(100, Some(1_000)).unwrap();
+        let io = IoTotals::default();
+        assert_eq!(compute_stats(&response, &precpu, io, (3.0, io)), None);
+    }
+
+    #[test]
+    fn only_events_that_change_the_list_are_followed() {
+        let is_followed = |action: &str| {
+            changes_list(&EventMessage {
+                action: Some(action.into()),
+                ..Default::default()
+            })
+        };
+        assert!(is_followed("start"));
+        assert!(is_followed("health_status: unhealthy"));
+        assert!(!is_followed("top"));
+        assert!(!is_followed("exec_start: sh"));
     }
 
     #[test]
