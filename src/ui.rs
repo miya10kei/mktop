@@ -17,7 +17,6 @@ use crate::{
     app::{App, Container, HostStatus, LogView, Modal, Panel, Sample, Sort, SortBy},
     event::TopTable,
     format::{bytes, duration, rate},
-    system::SystemSnapshot,
 };
 
 const ACCENT: Color = Color::Cyan;
@@ -67,7 +66,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         app.areas = if app.expanded {
             vec![(app.focus, body)]
         } else {
-            layout(body, app.has_docker(), app.focus)
+            layout(body, app)
         };
         if !app.areas.iter().any(|(panel, _)| *panel == app.focus) {
             app.focus = app
@@ -81,6 +80,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 Panel::Memory => draw_memory(frame, app, area),
                 Panel::Network => draw_network(frame, app, area),
                 Panel::Disk => draw_disk(frame, app, area),
+                Panel::Usage => draw_usage(frame, app, area),
+                Panel::Temperature => draw_temperatures(frame, app, area),
                 Panel::Containers => draw_containers(frame, app, area),
                 Panel::Processes => draw_processes(frame, app, area),
             }
@@ -94,7 +95,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
 }
 
-fn layout(area: Rect, has_docker: bool, focus: Panel) -> Vec<(Panel, Rect)> {
+fn layout(area: Rect, app: &App) -> Vec<(Panel, Rect)> {
     let graph_rows = match area.height {
         0..18 => 0,
         18..34 => 1,
@@ -108,17 +109,29 @@ fn layout(area: Rect, has_docker: bool, focus: Panel) -> Vec<(Panel, Rect)> {
     .areas(area);
 
     let mut areas = Vec::new();
-    let rows = [[Panel::Cpu, Panel::Memory], [Panel::Network, Panel::Disk]];
     let rects =
         Layout::vertical(vec![Constraint::Length(graph_height); graph_rows as usize]).split(graphs);
-    for (panels, rect) in rows.into_iter().zip(rects.iter()) {
-        let columns = Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)])
-            .areas::<2>(*rect);
-        areas.extend(panels.into_iter().zip(columns));
+    let thirds = Layout::horizontal([Constraint::Ratio(1, 3); 3]);
+    if let Some(row) = rects.first() {
+        let columns = thirds.areas::<3>(*row);
+        areas.extend(
+            [Panel::Cpu, Panel::Memory, Panel::Network]
+                .into_iter()
+                .zip(columns),
+        );
+    }
+    if let Some(row) = rects.get(1) {
+        let [left, middle, right] = thirds.areas(*row);
+        areas.push((Panel::Disk, left));
+        if app.has_temperatures() {
+            areas.extend([(Panel::Usage, middle), (Panel::Temperature, right)]);
+        } else {
+            areas.push((Panel::Usage, middle.union(right)));
+        }
     }
 
     let halves = [Constraint::Percentage(50); 2];
-    if !has_docker {
+    if !app.has_docker() {
         areas.push((Panel::Processes, tables));
     } else if area.width >= SIDE_BY_SIDE_WIDTH {
         let [left, right] = Layout::horizontal(halves).areas(tables);
@@ -128,7 +141,7 @@ fn layout(area: Rect, has_docker: bool, focus: Panel) -> Vec<(Panel, Rect)> {
         areas.extend([(Panel::Containers, top), (Panel::Processes, bottom)]);
     } else {
         // 両方を並べると数行しか見えないため、片方だけを大きく出し、もう片方は見出しに畳む
-        let sizes = match focus {
+        let sizes = match app.focus {
             Panel::Processes => [Constraint::Length(2), Constraint::Min(0)],
             _ => [Constraint::Min(0), Constraint::Length(2)],
         };
@@ -210,7 +223,8 @@ fn draw_footer(frame: &mut Frame, app: &mut App, area: Rect) {
             Panel::Containers => &[
                 ("?", "help"),
                 ("Tab", "focus"),
-                ("Enter", "link processes"),
+                ("↑↓", "switch container"),
+                ("Esc", "show all"),
                 ("l", "logs"),
                 ("s", "start/stop"),
                 ("r", "restart"),
@@ -343,7 +357,7 @@ fn draw_cpu(frame: &mut Frame, app: &App, area: Rect) {
     let inner = block.inner(area);
     let per_column = inner.height.max(1) as usize;
     let columns = system.cores.len().div_ceil(per_column) as u16;
-    let legend_width = (columns * 12).min(inner.width / 2);
+    let legend_width = columns.min(inner.width / 3 / 12) * 12;
     let [graph, cores] =
         Layout::horizontal([Constraint::Min(0), Constraint::Length(legend_width)]).areas(inner);
     frame.render_widget(block, area);
@@ -448,47 +462,41 @@ fn draw_disk(frame: &mut Frame, app: &App, area: Rect) {
         Series::new("W", Color::Yellow, points(app, |s| s.disk_write)),
     ];
     series.extend(linked_series(app, |s| s.disk_read + s.disk_write));
-    let details = app.system.as_ref().map(disk_details).unwrap_or_default();
-    let width = if details.is_empty() || area.width < 50 {
-        0
-    } else {
-        area.width / 2
-    };
-    let [graph, list] =
-        Layout::horizontal([Constraint::Min(0), Constraint::Length(width)]).areas(area);
-    draw_rates(frame, app, Panel::Disk, "Disk", graph, &series);
-    if width > 0 {
-        let table = Table::new(
-            details,
-            [
-                Constraint::Fill(1),
-                Constraint::Length(5),
-                Constraint::Length(13),
-            ],
-        )
-        .block(panel(app, Panel::Disk, " Usage / Temp "));
-        frame.render_widget(table, list);
-    }
+    draw_rates(frame, app, Panel::Disk, "Disk", area, &series);
 }
 
-fn disk_details(system: &SystemSnapshot) -> Vec<Row<'static>> {
-    let disks = system.disks.iter().map(|disk| {
+fn draw_usage(frame: &mut Frame, app: &App, area: Rect) {
+    let rows = app.system.iter().flat_map(|s| &s.disks).map(|disk| {
         let used = disk.used as f64 / disk.total.max(1) as f64 * 100.0;
         Row::new([
             Cell::new(disk.mount.clone()),
-            Cell::new(format!("{used:>4.0}%")).fg(load_color(used)),
-            Cell::new(
-                Line::from(format!("{}/{}", bytes(disk.used), bytes(disk.total))).right_aligned(),
-            ),
+            right(format!("{used:.0}%")).fg(load_color(used)),
+            right(format!("{}/{}", bytes(disk.used), bytes(disk.total))),
         ])
     });
-    let temps = system.temps.iter().map(|(label, celsius)| {
-        Row::new([
-            Cell::new(label.clone()),
-            Cell::new(format!("{celsius:>3.0}°C")).fg(load_color(*celsius as f64)),
-        ])
-    });
-    disks.chain(temps).collect()
+    let widths = [
+        Constraint::Fill(1),
+        Constraint::Length(5),
+        Constraint::Length(13),
+    ];
+    let table = Table::new(rows, widths).block(panel(app, Panel::Usage, " Disk usage ".bold()));
+    frame.render_widget(table, area);
+}
+
+fn draw_temperatures(frame: &mut Frame, app: &App, area: Rect) {
+    let rows = app
+        .system
+        .iter()
+        .flat_map(|s| &s.temps)
+        .map(|(label, celsius)| {
+            Row::new([
+                Cell::new(label.clone()),
+                right(format!("{celsius:.0}°C")).fg(load_color(*celsius as f64)),
+            ])
+        });
+    let block = panel(app, Panel::Temperature, " Temperature ".bold());
+    let table = Table::new(rows, [Constraint::Fill(1), Constraint::Length(6)]).block(block);
+    frame.render_widget(table, area);
 }
 
 fn header_cell(label: &str, sort: Sort, by: Option<SortBy>, right: bool) -> Cell<'static> {
@@ -811,6 +819,14 @@ fn draw_processes(frame: &mut Frame, app: &mut App, area: Rect) {
         }
         None => {
             let rows = app.visible_processes();
+            let is_waiting = rows.is_empty()
+                && app.process_list.filter.is_empty()
+                && app.linked_container().is_some_and(Container::is_running);
+            if is_waiting {
+                let block = panel(app, Panel::Processes, title);
+                frame.render_widget(Paragraph::new("loading…").fg(MUTED).block(block), area);
+                return;
+            }
             title.insert(1, format!("{} ", rows.len()).into());
             let block = panel(app, Panel::Processes, title);
             let list = (app.process_list.sort, selected);
@@ -923,7 +939,7 @@ fn draw_confirm(frame: &mut Frame, message: &str) {
 }
 
 fn draw_help(frame: &mut Frame) {
-    const HELP: [(&str, &str); 24] = [
+    const HELP: [(&str, &str); 25] = [
         ("", "General"),
         ("Tab / Shift+Tab", "move focus"),
         ("e", "expand the focused panel"),
@@ -936,7 +952,8 @@ fn draw_help(frame: &mut Frame) {
         ("/", "filter"),
         ("c m n", "sort by CPU, memory, name (again: reverse)"),
         ("", "Containers"),
-        ("Enter", "link processes and graphs to the container"),
+        ("↑↓", "switch processes and graphs to the container"),
+        ("Enter / Esc", "toggle / show the whole host"),
         ("l, →", "logs"),
         ("s", "start / stop"),
         ("r", "restart"),
@@ -994,7 +1011,7 @@ mod tests {
             }
             press(&mut app, KeyCode::Char('n'));
             press(&mut app, KeyCode::Char('e'));
-            for _ in 0..6 {
+            for _ in 0..8 {
                 press(&mut app, KeyCode::Tab);
                 render(&mut app, width, height);
             }
@@ -1023,6 +1040,33 @@ mod tests {
         let both = plot(&[line(90.0), line(10.0)]);
         assert_ne!(both, plot(&[line(90.0)]));
         assert_ne!(both, plot(&[line(10.0)]));
+    }
+
+    #[test]
+    fn graphs_are_laid_out_in_three_columns() {
+        let mut app = app();
+        for has_temperatures in [false, true] {
+            if has_temperatures {
+                app.system.as_mut().unwrap().temps = vec![("cpu".into(), 50.0)];
+            }
+            render(&mut app, 150, 50);
+            let row = |panels: &[Panel]| -> Vec<_> {
+                let find = |p| app.areas.iter().find(|(shown, _)| shown == p).unwrap().1;
+                panels.iter().map(|p| (find(p).x, find(p).width)).collect()
+            };
+            assert_eq!(
+                row(&[Panel::Cpu, Panel::Memory, Panel::Network]),
+                [(0, 50), (50, 50), (100, 50)]
+            );
+            if has_temperatures {
+                assert_eq!(
+                    row(&[Panel::Disk, Panel::Usage, Panel::Temperature]),
+                    [(0, 50), (50, 50), (100, 50)]
+                );
+            } else {
+                assert_eq!(row(&[Panel::Disk, Panel::Usage]), [(0, 50), (50, 100)]);
+            }
+        }
     }
 
     #[test]

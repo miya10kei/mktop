@@ -27,6 +27,8 @@ pub enum Panel {
     Memory,
     Network,
     Disk,
+    Usage,
+    Temperature,
     Containers,
     Processes,
 }
@@ -216,7 +218,7 @@ pub struct App {
     pub container_list: ListState<ContainerKey>,
     pub process_list: ListState<u32>,
     pub show_stopped: bool,
-    /// Enterで選んだコンテナ。プロセス一覧とグラフをこのコンテナに絞る。
+    /// プロセス一覧とグラフに反映するコンテナ。一覧でカーソルを動かすと追従する。
     pub linked: Option<ContainerKey>,
     pub top: Option<(ContainerKey, Result<TopTable, String>)>,
     top_requested: Option<Instant>,
@@ -274,6 +276,10 @@ impl App {
 
     pub fn has_docker(&self) -> bool {
         !self.hosts.is_empty()
+    }
+
+    pub fn has_temperatures(&self) -> bool {
+        self.system.as_ref().is_some_and(|s| !s.temps.is_empty())
     }
 
     pub fn container_counts(&self, host: usize) -> (usize, usize) {
@@ -450,9 +456,19 @@ impl App {
     }
 
     fn link(&mut self, key: Option<ContainerKey>) {
+        if self.linked == key {
+            return;
+        }
         self.linked = key;
         self.top = None;
         self.top_requested = None;
+        self.process_list.selection = Selection::default();
+    }
+
+    fn link_selected(&mut self) {
+        if let Some(key) = self.selected_container().map(|c| c.key.clone()) {
+            self.link(Some(key));
+        }
     }
 
     fn container_keys(&self) -> Vec<ContainerKey> {
@@ -479,6 +495,9 @@ impl App {
 
     fn sync_selections(&mut self) {
         let keys = self.container_keys();
+        if let Some(key) = &self.linked {
+            self.container_list.selection.pin(key.clone());
+        }
         self.container_list.selection.sync(&keys);
         let keys = self.process_keys();
         self.process_list.selection.sync(&keys);
@@ -529,6 +548,7 @@ impl App {
         if is_ctrl && key.code == KeyCode::Char('c') {
             return Some(Command::Quit);
         }
+        let was_listed = self.is_linked_listed();
         let command = if self.modal.is_some() {
             self.on_modal_key(key.code)
         } else if self.filtering {
@@ -540,7 +560,18 @@ impl App {
             self.on_main_key(key.code)
         };
         self.sync_selections();
+        // 再起動などで一時的に消えたときは戻るのを待ち、絞り込みで外れたときだけ隣へ移る
+        if was_listed && self.linked.is_some() && !self.is_linked_listed() {
+            self.link_selected();
+            self.sync_selections();
+        }
         command
+    }
+
+    fn is_linked_listed(&self) -> bool {
+        self.linked
+            .as_ref()
+            .is_some_and(|key| self.visible_containers().iter().any(|c| &c.key == key))
     }
 
     fn on_modal_key(&mut self, code: KeyCode) -> Option<Command> {
@@ -645,7 +676,16 @@ impl App {
     }
 
     fn panels(&self) -> Vec<Panel> {
-        let mut panels = vec![Panel::Cpu, Panel::Memory, Panel::Network, Panel::Disk];
+        let mut panels = vec![
+            Panel::Cpu,
+            Panel::Memory,
+            Panel::Network,
+            Panel::Disk,
+            Panel::Usage,
+        ];
+        if self.has_temperatures() {
+            panels.push(Panel::Temperature);
+        }
         if self.has_docker() {
             panels.push(Panel::Containers);
         }
@@ -687,6 +727,7 @@ impl App {
             Panel::Containers => {
                 let keys = self.container_keys();
                 self.container_list.selection.move_by(delta, &keys);
+                self.link_selected();
             }
             Panel::Processes => {
                 let keys = self.process_keys();
@@ -837,6 +878,7 @@ impl App {
                     let keys = self.container_keys();
                     if index < keys.len() {
                         self.container_list.selection.select(index, &keys);
+                        self.link_selected();
                     }
                 }
                 Panel::Processes => {
@@ -943,10 +985,55 @@ pub mod tests {
     }
 
     #[test]
+    fn moving_the_cursor_switches_the_linked_container() {
+        let mut app = app();
+        assert_eq!(app.linked, None);
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.linked, Some(key("db")));
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.linked, Some(key("web")));
+        assert_eq!(pids(&app), [2]);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(pids(&app), [1, 2, 3]);
+    }
+
+    #[test]
+    fn linked_container_stays_selected_when_the_order_changes() {
+        let mut app = app();
+        press(&mut app, KeyCode::Enter);
+        app.on_event(Event::Stats {
+            key: key("db"),
+            stats: ContainerStats {
+                cpu: 90.0,
+                ..Default::default()
+            },
+        });
+        assert_eq!(app.selected_container().unwrap().key, key("web"));
+        assert_eq!(app.linked, Some(key("web")));
+    }
+
+    #[test]
+    fn link_survives_a_restart_but_follows_the_filter() {
+        let mut app = app();
+        press(&mut app, KeyCode::Enter);
+        for state in ["exited", "running"] {
+            app.on_event(Event::Containers {
+                host: 0,
+                containers: vec![container("web", state), container("db", "running")],
+            });
+            assert_eq!(app.linked, Some(key("web")));
+        }
+        assert_eq!(app.selected_container().unwrap().key, key("web"));
+
+        press(&mut app, KeyCode::Char('/'));
+        press(&mut app, KeyCode::Char('d'));
+        assert_eq!(app.linked, Some(key("db")));
+    }
+
+    #[test]
     fn docker_top_is_used_when_the_host_cannot_see_the_processes() {
         let mut app = app();
         press(&mut app, KeyCode::Down);
-        press(&mut app, KeyCode::Enter);
         assert_eq!(app.on_tick(), Some(Command::FetchTop(key("db"))));
         assert_eq!(app.on_tick(), None);
 

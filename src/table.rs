@@ -19,6 +19,10 @@ impl<K: Clone + PartialEq> Selection<K> {
         self.index
     }
 
+    pub fn pin(&mut self, key: K) {
+        self.key = Some(key);
+    }
+
     /// 先頭を選んでいる間は項目を追わず、常に先頭の行を選ぶ。
     pub fn sync(&mut self, keys: &[K]) {
         let Some(key) = &self.key else {

@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
+    path::Path,
     sync::mpsc::{Receiver, RecvTimeoutError},
     time::{Duration, Instant},
 };
@@ -133,7 +134,13 @@ impl Collector {
         let (mut read, mut written) = (0, 0);
         let mut disks = Vec::new();
         for disk in self.disks.iter() {
-            if disk.total_space() == 0 || !seen_devices.insert(disk.name().to_os_string()) {
+            // 起動中のコンテナの数だけ並ぶため除く。コンテナ内で動かすと / 自体がoverlayになる
+            let is_container_root =
+                disk.file_system() == "overlay" && disk.mount_point() != Path::new("/");
+            if is_container_root
+                || disk.total_space() == 0
+                || !seen_devices.insert(disk.name().to_os_string())
+            {
                 continue;
             }
             let usage = disk.usage();
