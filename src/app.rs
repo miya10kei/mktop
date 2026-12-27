@@ -1,0 +1,1068 @@
+use std::{
+    cmp::Ordering,
+    collections::{HashMap, VecDeque},
+    time::{Duration, Instant},
+};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::{Position, Rect};
+
+use crate::{
+    docker::{ContainerAction, ContainerKey, ContainerStats, ContainerSummary, LogLine},
+    event::{Event, TopTable},
+    system::{KillRequest, KillSignal, ProcessInfo, SystemSnapshot},
+    table::Selection,
+};
+
+pub const MAX_WINDOW: u64 = 600;
+const MIN_WINDOW: u64 = 15;
+const MAX_LOG_LINES: usize = 5_000;
+const PAGE: isize = 10;
+const NOTICE_TTL: Duration = Duration::from_secs(5);
+const TOP_INTERVAL: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Panel {
+    Cpu,
+    Memory,
+    Network,
+    Disk,
+    Containers,
+    Processes,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SortBy {
+    Cpu,
+    Memory,
+    Name,
+    Pid,
+    Uptime,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Sort {
+    pub by: SortBy,
+    pub descending: bool,
+}
+
+impl Sort {
+    fn new(by: SortBy) -> Self {
+        Self {
+            by,
+            descending: matches!(by, SortBy::Cpu | SortBy::Memory | SortBy::Uptime),
+        }
+    }
+
+    fn choose(&mut self, by: SortBy) {
+        if self.by == by {
+            self.descending = !self.descending;
+        } else {
+            *self = Self::new(by);
+        }
+    }
+
+    fn apply(&self, ordering: Ordering) -> Ordering {
+        if self.descending {
+            ordering.reverse()
+        } else {
+            ordering
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct ListState<K> {
+    pub selection: Selection<K>,
+    pub sort: Sort,
+    pub filter: String,
+}
+
+impl<K> ListState<K> {
+    fn new() -> Self {
+        Self {
+            selection: Selection::default(),
+            sort: Sort::new(SortBy::Cpu),
+            filter: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Container {
+    pub key: ContainerKey,
+    pub summary: ContainerSummary,
+    pub stats: Option<ContainerStats>,
+    pub history: VecDeque<(Instant, ContainerStats)>,
+}
+
+impl Container {
+    pub fn is_running(&self) -> bool {
+        self.summary.state == "running"
+    }
+
+    fn cpu(&self) -> f64 {
+        self.stats.as_ref().map_or(-1.0, |s| s.cpu)
+    }
+
+    fn mem(&self) -> u64 {
+        self.stats.as_ref().map_or(0, |s| s.mem)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostStatus {
+    Connecting,
+    Up,
+    Down(String),
+}
+
+#[derive(Debug)]
+pub struct Host {
+    pub name: String,
+    pub status: HostStatus,
+}
+
+#[derive(Clone, Debug)]
+pub struct Sample {
+    pub at: Instant,
+    pub cpu: f64,
+    pub cores: Vec<f64>,
+    pub mem: f64,
+    pub swap: f64,
+    pub net_rx: f64,
+    pub net_tx: f64,
+    pub disk_read: f64,
+    pub disk_write: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Command {
+    Quit,
+    Kill(KillRequest),
+    Container {
+        key: ContainerKey,
+        name: String,
+        action: ContainerAction,
+    },
+    FetchTop(ContainerKey),
+    OpenLogs {
+        key: ContainerKey,
+        session: u64,
+    },
+    CloseLogs,
+}
+
+#[derive(Debug)]
+pub struct LogView {
+    pub session: u64,
+    pub name: String,
+    pub lines: VecDeque<LogLine>,
+    pub filter: String,
+    /// 最新行から何行さかのぼっているか。0なら追従する。
+    pub scroll: usize,
+    pub column: u16,
+    pub ended: Option<String>,
+}
+
+impl LogView {
+    pub fn visible(&self) -> Vec<&LogLine> {
+        self.lines
+            .iter()
+            .filter(|line| self.matches(line))
+            .collect()
+    }
+
+    fn matches(&self, line: &LogLine) -> bool {
+        contains(&line.text, &self.filter)
+    }
+
+    fn append(&mut self, lines: Vec<LogLine>) {
+        for line in lines {
+            if self.scroll > 0 && self.matches(&line) {
+                self.scroll += 1;
+            }
+            self.lines.push_back(line);
+            if self.lines.len() > MAX_LOG_LINES {
+                self.lines.pop_front();
+            }
+        }
+    }
+
+    fn scroll_by(&mut self, delta: isize) {
+        let max = self.visible().len().saturating_sub(1);
+        self.scroll = self.scroll.saturating_add_signed(delta).min(max);
+    }
+}
+
+#[derive(Debug)]
+pub enum Modal {
+    Help,
+    Confirm { message: String, command: Command },
+}
+
+#[derive(Debug)]
+pub struct Notice {
+    pub text: String,
+    pub is_error: bool,
+    at: Instant,
+}
+
+pub struct App {
+    pub system: Option<SystemSnapshot>,
+    pub samples: VecDeque<Sample>,
+    pub hosts: Vec<Host>,
+    containers: HashMap<ContainerKey, Container>,
+    pub container_list: ListState<ContainerKey>,
+    pub process_list: ListState<u32>,
+    pub show_stopped: bool,
+    /// Enterで選んだコンテナ。プロセス一覧とグラフをこのコンテナに絞る。
+    pub linked: Option<ContainerKey>,
+    pub top: Option<(ContainerKey, Result<TopTable, String>)>,
+    top_requested: Option<Instant>,
+    pub focus: Panel,
+    pub expanded: bool,
+    pub frozen: bool,
+    pub filtering: bool,
+    pub window: u64,
+    pub modal: Option<Modal>,
+    pub logs: Option<LogView>,
+    pub notice: Option<Notice>,
+    /// 直前に描画したパネルの位置。マウス操作の判定に使う。
+    pub areas: Vec<(Panel, Rect)>,
+    pub first_rows: HashMap<Panel, usize>,
+    log_sessions: u64,
+}
+
+impl App {
+    pub fn new(hosts: Vec<String>, show_stopped: bool) -> Self {
+        let focus = if hosts.is_empty() {
+            Panel::Processes
+        } else {
+            Panel::Containers
+        };
+        Self {
+            system: None,
+            samples: VecDeque::new(),
+            hosts: hosts
+                .into_iter()
+                .map(|name| Host {
+                    name,
+                    status: HostStatus::Connecting,
+                })
+                .collect(),
+            containers: HashMap::new(),
+            container_list: ListState::new(),
+            process_list: ListState::new(),
+            show_stopped,
+            linked: None,
+            top: None,
+            top_requested: None,
+            focus,
+            expanded: false,
+            frozen: false,
+            filtering: false,
+            window: 60,
+            modal: None,
+            logs: None,
+            notice: None,
+            areas: Vec::new(),
+            first_rows: HashMap::new(),
+            log_sessions: 0,
+        }
+    }
+
+    pub fn has_docker(&self) -> bool {
+        !self.hosts.is_empty()
+    }
+
+    pub fn container_counts(&self, host: usize) -> (usize, usize) {
+        let of_host = || self.containers.values().filter(|c| c.key.host == host);
+        (
+            of_host().filter(|c| c.is_running()).count(),
+            of_host().count(),
+        )
+    }
+
+    pub fn linked_container(&self) -> Option<&Container> {
+        self.containers.get(self.linked.as_ref()?)
+    }
+
+    pub fn container_name(&self, id: &str) -> Option<&str> {
+        self.containers
+            .values()
+            .find(|c| c.key.id == id)
+            .map(|c| c.summary.name.as_str())
+    }
+
+    pub fn visible_containers(&self) -> Vec<&Container> {
+        let list = &self.container_list;
+        let mut rows: Vec<_> = self
+            .containers
+            .values()
+            .filter(|c| self.show_stopped || c.is_running())
+            .filter(|c| {
+                contains(&c.summary.name, &list.filter) || contains(&c.summary.image, &list.filter)
+            })
+            .collect();
+        rows.sort_by(|a, b| {
+            let ordering = match list.sort.by {
+                SortBy::Cpu | SortBy::Pid => a.cpu().total_cmp(&b.cpu()),
+                SortBy::Memory => a.mem().cmp(&b.mem()),
+                SortBy::Name => a.summary.name.cmp(&b.summary.name),
+                SortBy::Uptime => a.summary.created.cmp(&b.summary.created),
+            };
+            list.sort
+                .apply(ordering)
+                .then_with(|| a.summary.name.cmp(&b.summary.name))
+                .then_with(|| a.key.id.cmp(&b.key.id))
+        });
+        rows
+    }
+
+    pub fn visible_processes(&self) -> Vec<&ProcessInfo> {
+        let list = &self.process_list;
+        let linked = self.linked.as_ref().map(|key| key.id.as_str());
+        let mut rows: Vec<_> = self
+            .system
+            .iter()
+            .flat_map(|s| &s.processes)
+            .filter(|p| linked.is_none() || p.container_id.as_deref() == linked)
+            .filter(|p| {
+                contains(&p.command, &list.filter)
+                    || contains(&p.name, &list.filter)
+                    || p.pid.to_string() == list.filter
+            })
+            .collect();
+        rows.sort_by(|a, b| {
+            let ordering = match list.sort.by {
+                SortBy::Cpu => a.cpu.total_cmp(&b.cpu),
+                SortBy::Memory => a.mem.cmp(&b.mem),
+                SortBy::Name => a.name.cmp(&b.name),
+                SortBy::Pid | SortBy::Uptime => a.pid.cmp(&b.pid),
+            };
+            list.sort.apply(ordering).then_with(|| a.pid.cmp(&b.pid))
+        });
+        rows
+    }
+
+    /// コンテナのプロセスがホストから見えないとき（Docker DesktopのVMやリモートホスト）に、
+    /// 代わりに表示する`docker top`の結果。
+    pub fn top_fallback(&self) -> Option<&Result<TopTable, String>> {
+        let linked = self.linked.as_ref()?;
+        if self.host_sees_linked_processes() {
+            return None;
+        }
+        self.top
+            .as_ref()
+            .filter(|(key, _)| key == linked)
+            .map(|(_, result)| result)
+    }
+
+    pub fn on_event(&mut self, event: Event) {
+        match event {
+            Event::Notice { text, is_error } => self.notify(text, is_error),
+            Event::Logs { session, lines } => {
+                if let Some(logs) = self.logs.as_mut().filter(|l| l.session == session) {
+                    logs.append(lines);
+                }
+            }
+            Event::LogsEnded { session, reason } => {
+                if let Some(logs) = self.logs.as_mut().filter(|l| l.session == session) {
+                    logs.ended = Some(reason);
+                }
+            }
+            _ if self.frozen => {}
+            Event::System(snapshot) => self.on_system(*snapshot),
+            Event::Containers { host, containers } => self.on_containers(host, containers),
+            Event::HostDown { host, error } => {
+                self.hosts[host].status = HostStatus::Down(error);
+                self.containers.retain(|key, _| key.host != host);
+                self.drop_missing_link();
+            }
+            Event::Stats { key, stats } => {
+                if let Some(container) = self.containers.get_mut(&key) {
+                    let now = Instant::now();
+                    container.history.push_back((now, stats.clone()));
+                    trim(&mut container.history, |(at, _)| *at);
+                    container.stats = Some(stats);
+                }
+            }
+            Event::Top { key, result } => {
+                if self.linked.as_ref() == Some(&key) {
+                    self.top = Some((key, result));
+                }
+            }
+        }
+        self.sync_selections();
+    }
+
+    fn on_system(&mut self, snapshot: SystemSnapshot) {
+        let percent = |used: u64, total: u64| match total {
+            0 => 0.0,
+            total => used as f64 / total as f64 * 100.0,
+        };
+        self.samples.push_back(Sample {
+            at: Instant::now(),
+            cpu: snapshot.cpu,
+            cores: snapshot.cores.clone(),
+            mem: percent(snapshot.mem_used, snapshot.mem_total),
+            swap: percent(snapshot.swap_used, snapshot.swap_total),
+            net_rx: snapshot.net_rx,
+            net_tx: snapshot.net_tx,
+            disk_read: snapshot.disk_read,
+            disk_write: snapshot.disk_write,
+        });
+        trim(&mut self.samples, |sample| sample.at);
+        self.system = Some(snapshot);
+    }
+
+    fn on_containers(&mut self, host: usize, summaries: Vec<ContainerSummary>) {
+        self.hosts[host].status = HostStatus::Up;
+        self.containers
+            .retain(|key, _| key.host != host || summaries.iter().any(|s| s.id == key.id));
+        for summary in summaries {
+            let key = ContainerKey {
+                host,
+                id: summary.id.clone(),
+            };
+            let container = self
+                .containers
+                .entry(key.clone())
+                .or_insert_with(|| Container {
+                    key,
+                    summary: summary.clone(),
+                    stats: None,
+                    history: VecDeque::new(),
+                });
+            container.summary = summary;
+            if !container.is_running() {
+                container.stats = None;
+            }
+        }
+        self.drop_missing_link();
+    }
+
+    fn drop_missing_link(&mut self) {
+        if self.linked.is_some() && self.linked_container().is_none() {
+            self.link(None);
+        }
+    }
+
+    fn link(&mut self, key: Option<ContainerKey>) {
+        self.linked = key;
+        self.top = None;
+        self.top_requested = None;
+    }
+
+    fn container_keys(&self) -> Vec<ContainerKey> {
+        self.visible_containers()
+            .iter()
+            .map(|c| c.key.clone())
+            .collect()
+    }
+
+    fn process_keys(&self) -> Vec<u32> {
+        match self.top_fallback() {
+            Some(Ok(top)) => (0..self.filtered_top(top).len() as u32).collect(),
+            Some(Err(_)) => Vec::new(),
+            None => self.visible_processes().iter().map(|p| p.pid).collect(),
+        }
+    }
+
+    pub fn filtered_top<'a>(&self, top: &'a TopTable) -> Vec<&'a Vec<String>> {
+        top.rows
+            .iter()
+            .filter(|row| contains(&row.join(" "), &self.process_list.filter))
+            .collect()
+    }
+
+    fn sync_selections(&mut self) {
+        let keys = self.container_keys();
+        self.container_list.selection.sync(&keys);
+        let keys = self.process_keys();
+        self.process_list.selection.sync(&keys);
+    }
+
+    fn notify(&mut self, text: String, is_error: bool) {
+        self.notice = Some(Notice {
+            text,
+            is_error,
+            at: Instant::now(),
+        });
+    }
+
+    pub fn on_tick(&mut self) -> Option<Command> {
+        if self
+            .notice
+            .as_ref()
+            .is_some_and(|n| n.at.elapsed() > NOTICE_TTL)
+        {
+            self.notice = None;
+        }
+        let key = self
+            .linked_container()
+            .filter(|c| c.is_running())?
+            .key
+            .clone();
+        let is_due = self
+            .top_requested
+            .is_none_or(|at| at.elapsed() >= TOP_INTERVAL);
+        if self.frozen || !is_due || self.host_sees_linked_processes() {
+            return None;
+        }
+        self.top_requested = Some(Instant::now());
+        Some(Command::FetchTop(key))
+    }
+
+    fn host_sees_linked_processes(&self) -> bool {
+        self.linked.as_ref().is_some_and(|key| {
+            self.system
+                .iter()
+                .flat_map(|s| &s.processes)
+                .any(|p| p.container_id.as_ref() == Some(&key.id))
+        })
+    }
+
+    pub fn on_key(&mut self, key: KeyEvent) -> Option<Command> {
+        let is_ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if is_ctrl && key.code == KeyCode::Char('c') {
+            return Some(Command::Quit);
+        }
+        let command = if self.modal.is_some() {
+            self.on_modal_key(key.code)
+        } else if self.filtering {
+            self.on_filter_key(key.code, is_ctrl);
+            None
+        } else if self.logs.is_some() {
+            self.on_log_key(key.code)
+        } else {
+            self.on_main_key(key.code)
+        };
+        self.sync_selections();
+        command
+    }
+
+    fn on_modal_key(&mut self, code: KeyCode) -> Option<Command> {
+        match self.modal.take()? {
+            Modal::Help => None,
+            Modal::Confirm { command, .. } if matches!(code, KeyCode::Char('y' | 'Y')) => {
+                Some(command)
+            }
+            Modal::Confirm { message, command } => {
+                if !matches!(code, KeyCode::Char('n' | 'N' | 'q') | KeyCode::Esc) {
+                    self.modal = Some(Modal::Confirm { message, command });
+                }
+                None
+            }
+        }
+    }
+
+    pub fn active_filter(&mut self) -> &mut String {
+        match (&mut self.logs, self.focus) {
+            (Some(logs), _) => &mut logs.filter,
+            (None, Panel::Containers) => &mut self.container_list.filter,
+            _ => &mut self.process_list.filter,
+        }
+    }
+
+    fn on_filter_key(&mut self, code: KeyCode, is_ctrl: bool) {
+        match code {
+            KeyCode::Enter => self.filtering = false,
+            KeyCode::Esc => {
+                self.active_filter().clear();
+                self.filtering = false;
+            }
+            KeyCode::Backspace => {
+                self.active_filter().pop();
+            }
+            KeyCode::Char('u') if is_ctrl => self.active_filter().clear(),
+            KeyCode::Char(c) if !is_ctrl => self.active_filter().push(c),
+            _ => {}
+        }
+        if let Some(logs) = &mut self.logs {
+            logs.scroll = 0;
+        }
+    }
+
+    fn on_log_key(&mut self, code: KeyCode) -> Option<Command> {
+        let logs = self.logs.as_mut()?;
+        match code {
+            KeyCode::Esc if !logs.filter.is_empty() => {
+                logs.filter.clear();
+                logs.scroll = 0;
+            }
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.logs = None;
+                return Some(Command::CloseLogs);
+            }
+            KeyCode::Up | KeyCode::Char('k') => logs.scroll_by(1),
+            KeyCode::Down | KeyCode::Char('j') => logs.scroll_by(-1),
+            KeyCode::PageUp => logs.scroll_by(PAGE),
+            KeyCode::PageDown => logs.scroll_by(-PAGE),
+            KeyCode::Home | KeyCode::Char('g') => logs.scroll_by(isize::MAX),
+            KeyCode::End | KeyCode::Char('G') => logs.scroll = 0,
+            KeyCode::Left | KeyCode::Char('h') => logs.column = logs.column.saturating_sub(8),
+            KeyCode::Right | KeyCode::Char('l') => logs.column = logs.column.saturating_add(8),
+            KeyCode::Char('/') => self.filtering = true,
+            KeyCode::Char('?') => self.modal = Some(Modal::Help),
+            _ => {}
+        }
+        None
+    }
+
+    fn on_main_key(&mut self, code: KeyCode) -> Option<Command> {
+        match code {
+            KeyCode::Char('q') => return Some(Command::Quit),
+            KeyCode::Char('?') => self.modal = Some(Modal::Help),
+            KeyCode::Tab => self.cycle_focus(1),
+            KeyCode::BackTab => self.cycle_focus(-1),
+            KeyCode::Char('e') => self.expanded = !self.expanded,
+            KeyCode::Char('f') => self.frozen = !self.frozen,
+            KeyCode::Char('+' | '=') => self.window = (self.window / 2).max(MIN_WINDOW),
+            KeyCode::Char('-') => self.window = (self.window * 2).min(MAX_WINDOW),
+            KeyCode::Esc => self.back(),
+            _ => {
+                return match self.focus {
+                    Panel::Containers => self.on_container_key(code),
+                    Panel::Processes => self.on_process_key(code),
+                    _ => None,
+                };
+            }
+        }
+        None
+    }
+
+    fn back(&mut self) {
+        let is_table = matches!(self.focus, Panel::Containers | Panel::Processes);
+        if is_table && !self.active_filter().is_empty() {
+            self.active_filter().clear();
+        } else if self.expanded {
+            self.expanded = false;
+        } else {
+            self.link(None);
+        }
+    }
+
+    fn panels(&self) -> Vec<Panel> {
+        let mut panels = vec![Panel::Cpu, Panel::Memory, Panel::Network, Panel::Disk];
+        if self.has_docker() {
+            panels.push(Panel::Containers);
+        }
+        panels.push(Panel::Processes);
+        if !self.expanded {
+            panels.retain(|panel| self.areas.iter().any(|(shown, _)| shown == panel));
+        }
+        panels
+    }
+
+    fn cycle_focus(&mut self, step: isize) {
+        let panels = self.panels();
+        if panels.is_empty() {
+            return;
+        }
+        let current = panels.iter().position(|p| *p == self.focus).unwrap_or(0) as isize;
+        self.focus = panels[(current + step).rem_euclid(panels.len() as isize) as usize];
+    }
+
+    fn on_list_key(&mut self, code: KeyCode) {
+        let delta = match code {
+            KeyCode::Up | KeyCode::Char('k') => -1,
+            KeyCode::Down | KeyCode::Char('j') => 1,
+            KeyCode::PageUp => -PAGE,
+            KeyCode::PageDown => PAGE,
+            KeyCode::Home | KeyCode::Char('g') => isize::MIN,
+            KeyCode::End | KeyCode::Char('G') => isize::MAX,
+            KeyCode::Char('/') => {
+                self.filtering = true;
+                return;
+            }
+            _ => return,
+        };
+        self.move_selection(self.focus, delta);
+    }
+
+    fn move_selection(&mut self, panel: Panel, delta: isize) {
+        match panel {
+            Panel::Containers => {
+                let keys = self.container_keys();
+                self.container_list.selection.move_by(delta, &keys);
+            }
+            Panel::Processes => {
+                let keys = self.process_keys();
+                self.process_list.selection.move_by(delta, &keys);
+            }
+            _ => {}
+        }
+    }
+
+    fn selected_container(&self) -> Option<&Container> {
+        let index = self.container_list.selection.index();
+        self.visible_containers().get(index).copied()
+    }
+
+    fn on_container_key(&mut self, code: KeyCode) -> Option<Command> {
+        match code {
+            KeyCode::Char('c') => self.container_list.sort.choose(SortBy::Cpu),
+            KeyCode::Char('m') => self.container_list.sort.choose(SortBy::Memory),
+            KeyCode::Char('n') => self.container_list.sort.choose(SortBy::Name),
+            KeyCode::Char('u') => self.container_list.sort.choose(SortBy::Uptime),
+            KeyCode::Char('a') => self.show_stopped = !self.show_stopped,
+            KeyCode::Enter => {
+                let key = self.selected_container()?.key.clone();
+                let next = (self.linked.as_ref() != Some(&key)).then_some(key);
+                self.link(next);
+            }
+            KeyCode::Char('l') | KeyCode::Right => return self.open_logs(),
+            KeyCode::Char('s') => {
+                let action = if self.selected_container()?.is_running() {
+                    ContainerAction::Stop
+                } else {
+                    ContainerAction::Start
+                };
+                return self.request_action(action);
+            }
+            KeyCode::Char('r') => return self.request_action(ContainerAction::Restart),
+            KeyCode::Char('D') => return self.request_action(ContainerAction::Remove),
+            _ => self.on_list_key(code),
+        }
+        None
+    }
+
+    fn open_logs(&mut self) -> Option<Command> {
+        let container = self.selected_container()?;
+        let (key, name) = (container.key.clone(), container.summary.name.clone());
+        self.log_sessions += 1;
+        self.logs = Some(LogView {
+            session: self.log_sessions,
+            name,
+            lines: VecDeque::new(),
+            filter: String::new(),
+            scroll: 0,
+            column: 0,
+            ended: None,
+        });
+        Some(Command::OpenLogs {
+            key,
+            session: self.log_sessions,
+        })
+    }
+
+    fn request_action(&mut self, action: ContainerAction) -> Option<Command> {
+        let container = self.selected_container()?;
+        let name = container.summary.name.clone();
+        let is_running = container.is_running();
+        let command = Command::Container {
+            key: container.key.clone(),
+            name: name.clone(),
+            action,
+        };
+        if action == ContainerAction::Start {
+            return Some(command);
+        }
+        let mut message = format!("{} container {name}?", action.verb());
+        if action == ContainerAction::Remove && is_running {
+            message.push_str(" It is still running.");
+        }
+        self.modal = Some(Modal::Confirm { message, command });
+        None
+    }
+
+    fn on_process_key(&mut self, code: KeyCode) -> Option<Command> {
+        match code {
+            KeyCode::Char('c') => self.process_list.sort.choose(SortBy::Cpu),
+            KeyCode::Char('m') => self.process_list.sort.choose(SortBy::Memory),
+            KeyCode::Char('n') => self.process_list.sort.choose(SortBy::Name),
+            KeyCode::Char('p') => self.process_list.sort.choose(SortBy::Pid),
+            KeyCode::Char('x') => self.request_kill(KillSignal::Term),
+            KeyCode::Char('X') => self.request_kill(KillSignal::Kill),
+            _ => self.on_list_key(code),
+        }
+        None
+    }
+
+    fn request_kill(&mut self, signal: KillSignal) {
+        if self.top_fallback().is_some() {
+            self.notify("these processes run on another host".into(), true);
+            return;
+        }
+        let index = self.process_list.selection.index();
+        let Some(process) = self.visible_processes().get(index).copied().cloned() else {
+            return;
+        };
+        self.modal = Some(Modal::Confirm {
+            message: format!("send {signal:?} to {} (pid {})?", process.name, process.pid),
+            command: Command::Kill(KillRequest {
+                pid: process.pid,
+                start_time: process.start_time,
+                name: process.name,
+                signal,
+            }),
+        });
+    }
+
+    pub fn on_mouse(&mut self, mouse: MouseEvent) {
+        let delta = match mouse.kind {
+            MouseEventKind::ScrollUp => -3,
+            MouseEventKind::ScrollDown => 3,
+            MouseEventKind::Down(MouseButton::Left) => 0,
+            _ => return,
+        };
+        if self.modal.is_some() || self.filtering {
+            return;
+        }
+        if let Some(logs) = &mut self.logs {
+            logs.scroll_by(-delta);
+            return;
+        }
+        let position = Position::new(mouse.column, mouse.row);
+        let Some((panel, area)) = self.areas.iter().find(|(_, area)| area.contains(position))
+        else {
+            return;
+        };
+        let (panel, area) = (*panel, *area);
+        if delta != 0 {
+            self.move_selection(panel, delta);
+            return;
+        }
+        self.focus = panel;
+        // 枠線と見出し行の2行を除いた位置が、表の先頭行になる
+        let Some(row) = mouse.row.checked_sub(area.y + 2) else {
+            return;
+        };
+        if mouse.row + 1 < area.bottom() {
+            let index = self.first_rows.get(&panel).copied().unwrap_or(0) + row as usize;
+            match panel {
+                Panel::Containers => {
+                    let keys = self.container_keys();
+                    if index < keys.len() {
+                        self.container_list.selection.select(index, &keys);
+                    }
+                }
+                Panel::Processes => {
+                    let keys = self.process_keys();
+                    if index < keys.len() {
+                        self.process_list.selection.select(index, &keys);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn contains(text: &str, filter: &str) -> bool {
+    filter.is_empty() || text.to_lowercase().contains(&filter.to_lowercase())
+}
+
+fn trim<T>(items: &mut VecDeque<T>, at: impl Fn(&T) -> Instant) {
+    let limit = Duration::from_secs(MAX_WINDOW + 5);
+    while items.front().is_some_and(|item| at(item).elapsed() > limit) {
+        items.pop_front();
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    pub fn app() -> App {
+        let mut app = App::new(vec!["local".into()], false);
+        app.on_event(Event::Containers {
+            host: 0,
+            containers: vec![
+                container("web", "running"),
+                container("db", "running"),
+                container("old", "exited"),
+            ],
+        });
+        app.on_event(Event::Stats {
+            key: key("web"),
+            stats: ContainerStats {
+                cpu: 50.0,
+                ..Default::default()
+            },
+        });
+        app.on_event(Event::System(Box::new(SystemSnapshot {
+            cpu: 10.0,
+            cores: vec![10.0; 4],
+            processes: vec![
+                process(1, "init", None),
+                process(2, "nginx", Some("web")),
+                process(3, "bash", None),
+            ],
+            ..Default::default()
+        })));
+        app
+    }
+
+    fn container(id: &str, state: &str) -> ContainerSummary {
+        ContainerSummary {
+            id: id.into(),
+            name: id.into(),
+            image: "image".into(),
+            state: state.into(),
+            status: String::new(),
+            created: 0,
+        }
+    }
+
+    fn process(pid: u32, name: &str, container_id: Option<&str>) -> ProcessInfo {
+        ProcessInfo {
+            pid,
+            start_time: 100,
+            name: name.into(),
+            container_id: container_id.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    fn key(id: &str) -> ContainerKey {
+        ContainerKey {
+            host: 0,
+            id: id.into(),
+        }
+    }
+
+    pub fn press(app: &mut App, code: KeyCode) -> Option<Command> {
+        app.on_key(KeyEvent::from(code))
+    }
+
+    fn pids(app: &App) -> Vec<u32> {
+        app.visible_processes().iter().map(|p| p.pid).collect()
+    }
+
+    #[test]
+    fn enter_toggles_the_link_to_the_container_processes() {
+        let mut app = app();
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(pids(&app), [2]);
+        assert_eq!(app.on_tick(), None);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(pids(&app), [1, 2, 3]);
+    }
+
+    #[test]
+    fn docker_top_is_used_when_the_host_cannot_see_the_processes() {
+        let mut app = app();
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.on_tick(), Some(Command::FetchTop(key("db"))));
+        assert_eq!(app.on_tick(), None);
+
+        let table = TopTable {
+            titles: vec!["PID".into()],
+            rows: vec![vec!["1".into()]],
+        };
+        app.on_event(Event::Top {
+            key: key("db"),
+            result: Ok(table),
+        });
+        assert!(app.top_fallback().is_some());
+
+        app.focus = Panel::Processes;
+        press(&mut app, KeyCode::Char('x'));
+        assert!(app.modal.is_none());
+    }
+
+    #[test]
+    fn link_is_released_when_the_container_is_removed() {
+        let mut app = app();
+        press(&mut app, KeyCode::Enter);
+        app.on_event(Event::Containers {
+            host: 0,
+            containers: vec![container("db", "running")],
+        });
+        assert_eq!(app.linked, None);
+    }
+
+    #[test]
+    fn stopped_containers_are_hidden_until_requested() {
+        let mut app = app();
+        assert_eq!(app.visible_containers().len(), 2);
+        press(&mut app, KeyCode::Char('a'));
+        assert_eq!(app.visible_containers().len(), 3);
+    }
+
+    #[test]
+    fn destructive_action_runs_only_after_confirmation() {
+        let mut app = app();
+        assert_eq!(press(&mut app, KeyCode::Char('D')), None);
+        assert_eq!(press(&mut app, KeyCode::Enter), None);
+        assert_eq!(press(&mut app, KeyCode::Char('n')), None);
+        assert!(app.modal.is_none());
+
+        press(&mut app, KeyCode::Char('D'));
+        let expected = Command::Container {
+            key: key("web"),
+            name: "web".into(),
+            action: ContainerAction::Remove,
+        };
+        assert_eq!(press(&mut app, KeyCode::Char('y')), Some(expected));
+    }
+
+    #[test]
+    fn confirmed_kill_targets_the_process_shown_in_the_dialog() {
+        let mut app = app();
+        app.focus = Panel::Processes;
+        press(&mut app, KeyCode::Char('x'));
+        app.on_event(Event::System(Box::new(SystemSnapshot {
+            processes: vec![process(9, "other", None)],
+            ..Default::default()
+        })));
+        let Some(Command::Kill(request)) = press(&mut app, KeyCode::Char('y')) else {
+            panic!("kill was not requested");
+        };
+        assert_eq!((request.pid, request.start_time), (1, 100));
+    }
+
+    #[test]
+    fn typing_a_filter_does_not_trigger_shortcuts() {
+        let mut app = app();
+        press(&mut app, KeyCode::Char('/'));
+        for c in "qD".chars() {
+            assert_eq!(press(&mut app, KeyCode::Char(c)), None);
+        }
+        assert_eq!(app.container_list.filter, "qD");
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.container_list.filter, "");
+    }
+
+    #[test]
+    fn frozen_app_ignores_new_metrics() {
+        let mut app = app();
+        press(&mut app, KeyCode::Char('f'));
+        app.on_event(Event::System(Box::default()));
+        assert_eq!(pids(&app), [1, 2, 3]);
+    }
+
+    #[test]
+    fn scrolled_logs_stay_in_place_when_lines_arrive() {
+        let mut app = app();
+        let Some(Command::OpenLogs { session, .. }) = press(&mut app, KeyCode::Char('l')) else {
+            panic!("logs were not opened");
+        };
+        let lines = |count| {
+            let line = LogLine {
+                text: "x".into(),
+                is_stderr: false,
+            };
+            vec![line; count]
+        };
+        app.on_event(Event::Logs {
+            session,
+            lines: lines(50),
+        });
+        press(&mut app, KeyCode::Up);
+        app.on_event(Event::Logs {
+            session,
+            lines: lines(5),
+        });
+        app.on_event(Event::Logs {
+            session: session + 1,
+            lines: lines(5),
+        });
+        let logs = app.logs.as_ref().unwrap();
+        assert_eq!((logs.lines.len(), logs.scroll), (55, 6));
+    }
+}
