@@ -19,6 +19,8 @@ const MIN_WINDOW: u64 = 15;
 const MAX_LOG_LINES: usize = 5_000;
 const PAGE: isize = 10;
 const NOTICE_TTL: Duration = Duration::from_secs(5);
+const AUTO_LINK_INTERVAL: Duration = Duration::from_secs(5);
+const AUTO_LINK_MARGIN: f64 = 5.0;
 const TOP_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -99,6 +101,26 @@ pub struct Container {
 }
 
 impl Container {
+    /// 注意が必要な状態の説明。`docker stop`による終了（137・143）は異常とみなさない。
+    pub fn alert(&self) -> Option<String> {
+        let status = self.summary.status.as_str();
+        match self.summary.state.as_str() {
+            "running" if status.contains("(unhealthy)") => Some("unhealthy".into()),
+            "restarting" => Some("restarting".into()),
+            "dead" => Some("dead".into()),
+            "exited" => {
+                let is_recent = ["second", "minute", "hour"]
+                    .iter()
+                    .any(|unit| status.contains(unit));
+                let is_expected = ["(0)", "(137)", "(143)"]
+                    .iter()
+                    .any(|code| status.contains(code));
+                (is_recent && !is_expected).then(|| shorten_age(status))
+            }
+            _ => None,
+        }
+    }
+
     pub fn is_running(&self) -> bool {
         self.summary.state == "running"
     }
@@ -220,6 +242,11 @@ pub struct App {
     pub show_stopped: bool,
     /// プロセス一覧とグラフに反映するコンテナ。一覧でカーソルを動かすと追従する。
     pub linked: Option<ContainerKey>,
+    /// 低いペインでの常時表示。操作されていない間は、負荷の高いコンテナを自動で選ぶ。
+    pub is_dock: bool,
+    /// ユーザーの操作で選んだコンテナか。自動で選んだときはfalse。
+    pub is_pinned: bool,
+    auto_linked: Option<Instant>,
     pub top: Option<(ContainerKey, Result<TopTable, String>)>,
     top_requested: Option<Instant>,
     pub focus: Panel,
@@ -258,6 +285,9 @@ impl App {
             process_list: ListState::new(),
             show_stopped,
             linked: None,
+            is_dock: false,
+            is_pinned: false,
+            auto_linked: None,
             top: None,
             top_requested: None,
             focus,
@@ -288,6 +318,21 @@ impl App {
             of_host().filter(|c| c.is_running()).count(),
             of_host().count(),
         )
+    }
+
+    pub fn alerts(&self) -> Vec<String> {
+        let mut alerts: Vec<_> = self
+            .containers
+            .values()
+            .filter_map(|c| Some(format!("{} {}", c.summary.name, c.alert()?)))
+            .collect();
+        alerts.sort();
+        let down = self
+            .hosts
+            .iter()
+            .filter(|host| matches!(host.status, HostStatus::Down(_)))
+            .map(|host| format!("docker {} is down", host.name));
+        down.chain(alerts).collect()
     }
 
     pub fn linked_container(&self) -> Option<&Container> {
@@ -400,6 +445,7 @@ impl App {
                 }
             }
         }
+        self.update_auto_link();
         self.sync_selections();
     }
 
@@ -451,7 +497,7 @@ impl App {
 
     fn drop_missing_link(&mut self) {
         if self.linked.is_some() && self.linked_container().is_none() {
-            self.link(None);
+            self.unlink();
         }
     }
 
@@ -468,6 +514,58 @@ impl App {
     fn link_selected(&mut self) {
         if let Some(key) = self.selected_container().map(|c| c.key.clone()) {
             self.link(Some(key));
+            self.is_pinned = true;
+        }
+    }
+
+    /// 操作の途中で自動選択が対象を変えないようにする。
+    fn pin(&mut self) {
+        self.is_pinned = self.linked.is_some();
+    }
+
+    fn unlink(&mut self) {
+        self.link(None);
+        self.is_pinned = false;
+        self.auto_linked = None;
+        self.update_auto_link();
+    }
+
+    fn update_auto_link(&mut self) {
+        if self.is_pinned || self.frozen {
+            return;
+        }
+        if !self.is_dock {
+            self.link(None);
+            return;
+        }
+        let busiest = self
+            .visible_containers()
+            .into_iter()
+            .filter(|c| c.is_running())
+            .max_by(|a, b| a.cpu().total_cmp(&b.cpu()));
+        let Some(busiest) = busiest else {
+            self.link(None);
+            return;
+        };
+        let current = self.linked_container().filter(|c| c.is_running());
+        let is_settled = self
+            .auto_linked
+            .is_some_and(|at| at.elapsed() < AUTO_LINK_INTERVAL);
+        // 負荷が近いコンテナの間で表示が頻繁に入れ替わらないようにする
+        let stays = current.is_some_and(|c| {
+            c.key == busiest.key || is_settled || busiest.cpu() < c.cpu() + AUTO_LINK_MARGIN
+        });
+        if !stays {
+            self.link(Some(busiest.key.clone()));
+            self.auto_linked = Some(Instant::now());
+        }
+    }
+
+    pub fn set_dock(&mut self, is_dock: bool) {
+        if self.is_dock != is_dock {
+            self.is_dock = is_dock;
+            self.update_auto_link();
+            self.sync_selections();
         }
     }
 
@@ -671,25 +769,29 @@ impl App {
         } else if self.expanded {
             self.expanded = false;
         } else {
-            self.link(None);
+            self.unlink();
         }
     }
 
     fn panels(&self) -> Vec<Panel> {
-        let mut panels = vec![
+        let mut panels = Vec::new();
+        if self.has_docker() {
+            panels.push(Panel::Containers);
+        }
+        panels.push(Panel::Processes);
+        if self.is_dock {
+            return panels;
+        }
+        panels.extend([
             Panel::Cpu,
             Panel::Memory,
             Panel::Network,
             Panel::Disk,
             Panel::Usage,
-        ];
+        ]);
         if self.has_temperatures() {
             panels.push(Panel::Temperature);
         }
-        if self.has_docker() {
-            panels.push(Panel::Containers);
-        }
-        panels.push(Panel::Processes);
         if !self.expanded {
             panels.retain(|panel| self.areas.iter().any(|(shown, _)| shown == panel));
         }
@@ -730,6 +832,7 @@ impl App {
                 self.link_selected();
             }
             Panel::Processes => {
+                self.pin();
                 let keys = self.process_keys();
                 self.process_list.selection.move_by(delta, &keys);
             }
@@ -750,9 +853,12 @@ impl App {
             KeyCode::Char('u') => self.container_list.sort.choose(SortBy::Uptime),
             KeyCode::Char('a') => self.show_stopped = !self.show_stopped,
             KeyCode::Enter => {
-                let key = self.selected_container()?.key.clone();
-                let next = (self.linked.as_ref() != Some(&key)).then_some(key);
-                self.link(next);
+                let key = &self.selected_container()?.key;
+                if self.is_pinned && self.linked.as_ref() == Some(key) {
+                    self.unlink();
+                } else {
+                    self.link_selected();
+                }
             }
             KeyCode::Char('l') | KeyCode::Right => return self.open_logs(),
             KeyCode::Char('s') => {
@@ -790,6 +896,7 @@ impl App {
     }
 
     fn request_action(&mut self, action: ContainerAction) -> Option<Command> {
+        self.pin();
         let container = self.selected_container()?;
         let name = container.summary.name.clone();
         let is_running = container.is_running();
@@ -823,6 +930,7 @@ impl App {
     }
 
     fn request_kill(&mut self, signal: KillSignal) {
+        self.pin();
         if self.top_fallback().is_some() {
             self.notify("these processes run on another host".into(), true);
             return;
@@ -867,11 +975,12 @@ impl App {
             return;
         }
         self.focus = panel;
-        // 枠線と見出し行の2行を除いた位置が、表の先頭行になる
-        let Some(row) = mouse.row.checked_sub(area.y + 2) else {
+        let border = if self.is_dock { 0 } else { 1 };
+        let first_row = area.y + border + 1;
+        let Some(row) = mouse.row.checked_sub(first_row) else {
             return;
         };
-        if mouse.row + 1 < area.bottom() {
+        if mouse.row + border < area.bottom() {
             let index = self.first_rows.get(&panel).copied().unwrap_or(0) + row as usize;
             match panel {
                 Panel::Containers => {
@@ -884,6 +993,7 @@ impl App {
                 Panel::Processes => {
                     let keys = self.process_keys();
                     if index < keys.len() {
+                        self.pin();
                         self.process_list.selection.select(index, &keys);
                     }
                 }
@@ -891,6 +1001,23 @@ impl App {
             }
         }
     }
+}
+
+/// 「Exited (1) 3 minutes ago」を「exited (1) 3m ago」に縮める。
+fn shorten_age(status: &str) -> String {
+    let mut text = status.to_lowercase();
+    for (long, short) in [
+        ("about a minute", "1m"),
+        ("about an hour", "1h"),
+        ("less than a second", "1s"),
+        (" seconds", "s"),
+        (" second", "s"),
+        (" minutes", "m"),
+        (" hours", "h"),
+    ] {
+        text = text.replace(long, short);
+    }
+    text
 }
 
 fn contains(text: &str, filter: &str) -> bool {
@@ -954,6 +1081,7 @@ pub mod tests {
             pid,
             start_time: 100,
             name: name.into(),
+            command: name.into(),
             container_id: container_id.map(str::to_string),
             ..Default::default()
         }
@@ -1028,6 +1156,89 @@ pub mod tests {
         press(&mut app, KeyCode::Char('/'));
         press(&mut app, KeyCode::Char('d'));
         assert_eq!(app.linked, Some(key("db")));
+    }
+
+    #[test]
+    fn dock_follows_the_busiest_container_until_the_user_picks_one() {
+        let mut app = app();
+        app.set_dock(true);
+        assert_eq!(app.linked, Some(key("web")));
+
+        let busy = |cpu| ContainerStats {
+            cpu,
+            ..Default::default()
+        };
+        app.auto_linked = None;
+        app.on_event(Event::Stats {
+            key: key("db"),
+            stats: busy(52.0),
+        });
+        assert_eq!(app.linked, Some(key("web")));
+        app.on_event(Event::Stats {
+            key: key("db"),
+            stats: busy(90.0),
+        });
+        assert_eq!(app.linked, Some(key("db")));
+
+        press(&mut app, KeyCode::Down);
+        app.auto_linked = None;
+        app.on_event(Event::Stats {
+            key: key("db"),
+            stats: busy(200.0),
+        });
+        assert_eq!(app.linked, Some(key("web")));
+
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.linked, Some(key("db")));
+        app.set_dock(false);
+        assert_eq!(app.linked, None);
+    }
+
+    #[test]
+    fn dock_does_not_switch_containers_while_confirming_a_kill() {
+        let mut app = app();
+        app.set_dock(true);
+        app.focus = Panel::Processes;
+        press(&mut app, KeyCode::Char('x'));
+        app.auto_linked = None;
+        app.on_event(Event::Stats {
+            key: key("db"),
+            stats: ContainerStats {
+                cpu: 200.0,
+                ..Default::default()
+            },
+        });
+        assert_eq!(app.linked, Some(key("web")));
+    }
+
+    #[test]
+    fn only_unexpected_states_raise_an_alert() {
+        let alert = |state: &str, status: &str| {
+            let mut app = App::new(vec!["local".into()], false);
+            let mut summary = container("job", state);
+            summary.status = status.into();
+            app.on_event(Event::Containers {
+                host: 0,
+                containers: vec![summary],
+            });
+            app.alerts().pop()
+        };
+        assert_eq!(
+            alert("exited", "Exited (1) 3 minutes ago").as_deref(),
+            Some("job exited (1) 3m ago")
+        );
+        assert_eq!(
+            alert("exited", "Exited (1) About an hour ago").as_deref(),
+            Some("job exited (1) 1h ago")
+        );
+        assert_eq!(
+            alert("running", "Up 2 hours (unhealthy)").as_deref(),
+            Some("job unhealthy")
+        );
+        assert_eq!(alert("running", "Up 2 hours (healthy)"), None);
+        assert_eq!(alert("exited", "Exited (0) 3 minutes ago"), None);
+        assert_eq!(alert("exited", "Exited (137) 3 minutes ago"), None);
+        assert_eq!(alert("exited", "Exited (1) 5 weeks ago"), None);
     }
 
     #[test]

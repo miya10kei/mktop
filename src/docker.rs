@@ -1,6 +1,9 @@
 use std::{
     collections::HashMap,
-    sync::{Arc, RwLock},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -11,7 +14,7 @@ use bollard::{
     models::{ContainerStatsResponse, ContainerSummary as ApiContainer},
     query_parameters::{
         ListContainersOptionsBuilder, LogsOptionsBuilder, RemoveContainerOptionsBuilder,
-        StatsOptionsBuilder,
+        StatsOptionsBuilder, TopOptionsBuilder,
     },
 };
 use futures_util::StreamExt;
@@ -86,6 +89,7 @@ impl ContainerAction {
 pub struct DockerHost {
     spec: String,
     client: RwLock<Option<Docker>>,
+    ps_format: AtomicUsize,
 }
 
 impl DockerHost {
@@ -128,6 +132,7 @@ impl DockerHub {
                 Arc::new(DockerHost {
                     spec: spec.clone(),
                     client: RwLock::new(None),
+                    ps_format: AtomicUsize::new(0),
                 })
             })
             .collect();
@@ -376,12 +381,45 @@ async fn perform(host: &DockerHost, id: &str, action: ContainerAction) -> Result
     Ok(())
 }
 
+/// 使える`ps`の書式はDockerホストのOSで違う（Rancher DesktopのVMはBusyBox）ため、詳しい順に試す。
+const PS_FORMATS: [Option<&str>; 3] = [
+    Some("-eo pid,pcpu,rss,args --sort=-pcpu"),
+    Some("-o pid,rss,args"),
+    None,
+];
+
 async fn top(host: &DockerHost, id: &str) -> Result<TopTable> {
-    let response = host.client()?.top_processes(id, None).await?;
-    Ok(TopTable {
-        titles: response.titles.unwrap_or_default(),
-        rows: response.processes.unwrap_or_default(),
-    })
+    let client = host.client()?;
+    let mut format = host.ps_format.load(Ordering::Relaxed);
+    loop {
+        let options = PS_FORMATS[format].map(|args| TopOptionsBuilder::new().ps_args(args).build());
+        match client.top_processes(id, options).await {
+            Ok(response) => {
+                host.ps_format.store(format, Ordering::Relaxed);
+                return Ok(normalize_top(
+                    response.titles.unwrap_or_default(),
+                    response.processes.unwrap_or_default(),
+                ));
+            }
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 500, ..
+            }) if format + 1 < PS_FORMATS.len() => format += 1,
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+fn normalize_top(mut titles: Vec<String>, mut rows: Vec<Vec<String>>) -> TopTable {
+    if let Some(column) = titles.iter().position(|title| title == "RSS") {
+        titles[column] = "MEM".into();
+        for cell in rows.iter_mut().filter_map(|row| row.get_mut(column)) {
+            // BusyBoxのpsは大きな値を「12m」のように単位付きで返すので、そのまま残す
+            if let Ok(kib) = cell.parse::<u64>() {
+                *cell = crate::format::bytes(kib * 1024);
+            }
+        }
+    }
+    TopTable { titles, rows }
 }
 
 async fn follow_logs(
@@ -530,6 +568,16 @@ mod tests {
         };
         let totals = IoTotals::from(&response);
         assert_eq!((totals.read, totals.write), (3, 30));
+    }
+
+    #[test]
+    fn top_memory_is_shown_in_readable_units() {
+        let titles = vec!["PID".into(), "RSS".into(), "COMMAND".into()];
+        let row = |rss: &str| vec!["1".into(), rss.into(), "sh".into()];
+        let table = normalize_top(titles, vec![row("2048"), row("12m")]);
+        assert_eq!(table.titles[1], "MEM");
+        assert_eq!(table.rows[0][1], "2.0M");
+        assert_eq!(table.rows[1][1], "12m");
     }
 
     #[test]

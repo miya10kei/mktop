@@ -1,3 +1,5 @@
+mod dock;
+
 use std::time::Instant;
 
 use ansi_to_tui::IntoText;
@@ -32,6 +34,33 @@ const CORE_COLORS: [Color; 6] = [
     Color::LightBlue,
 ];
 const SIDE_BY_SIDE_WIDTH: u16 = 150;
+const HELP: [(&str, &str); 25] = [
+    ("", "General"),
+    ("Tab / Shift+Tab", "move focus"),
+    ("e", "expand the focused panel"),
+    ("+ / -", "zoom the graphs in / out"),
+    ("f", "freeze"),
+    ("Esc", "clear filter / collapse / unlink"),
+    ("q, Ctrl+C", "quit"),
+    ("", "Lists"),
+    ("↑↓ jk, PgUp PgDn, g G", "move"),
+    ("/", "filter"),
+    ("c m n", "sort by CPU, memory, name (again: reverse)"),
+    ("", "Containers"),
+    ("↑↓", "switch processes and graphs to the container"),
+    ("Enter / Esc", "toggle / show the whole host"),
+    ("l, →", "logs"),
+    ("s", "start / stop"),
+    ("r", "restart"),
+    ("D", "remove"),
+    ("a", "show stopped containers"),
+    ("u", "sort by creation time"),
+    ("", "Processes"),
+    ("x", "send SIGTERM"),
+    ("X", "send SIGKILL"),
+    ("p", "sort by PID"),
+    ("", "press any key to close"),
+];
 
 type Points = Vec<(f64, f64)>;
 
@@ -52,6 +81,12 @@ impl Series {
 }
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
+    let is_dock = dock::fits(frame.area());
+    app.set_dock(is_dock);
+    if is_dock {
+        dock::draw(frame, app);
+        return;
+    }
     let [header, body, footer] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(0),
@@ -102,9 +137,9 @@ fn layout(area: Rect, app: &App) -> Vec<(Panel, Rect)> {
         _ => 2,
     };
     let graph_height = (area.height / 4).clamp(7, 14);
-    let [graphs, tables] = Layout::vertical([
-        Constraint::Length(graph_height * graph_rows),
+    let [tables, graphs] = Layout::vertical([
         Constraint::Min(0),
+        Constraint::Length(graph_height * graph_rows),
     ])
     .areas(area);
 
@@ -531,9 +566,9 @@ fn draw_table<T>(
     block: Block,
     columns: &[Column<T>],
     rows: &[&T],
-    list: (Sort, usize),
+    (sort, selected): (Sort, usize),
 ) -> usize {
-    let (sort, selected) = list;
+    let height = block.inner(area).height;
     let shown: Vec<_> = columns
         .iter()
         .filter(|c| area.width >= c.min_width)
@@ -551,13 +586,14 @@ fn draw_table<T>(
         .header(header)
         .row_highlight_style(Style::new().bg(SELECTED))
         .block(block);
-    let mut state = centered_state(rows.len(), selected, area);
+    let mut state = centered_state(rows.len(), selected, height);
     frame.render_stateful_widget(table, area, &mut state);
     state.offset()
 }
 
-fn centered_state(rows: usize, selected: usize, area: Rect) -> TableState {
-    let height = area.height.saturating_sub(3) as usize;
+/// `height`は見出し行を含む表の高さ。
+fn centered_state(rows: usize, selected: usize, height: u16) -> TableState {
+    let height = height.saturating_sub(1) as usize;
     let offset = selected
         .saturating_sub(height / 2)
         .min(rows.saturating_sub(height));
@@ -844,6 +880,7 @@ fn draw_top(
     area: Rect,
     selected: usize,
 ) -> usize {
+    let height = block.inner(area).height;
     let rows = app.filtered_top(top);
     let last = top.titles.len().saturating_sub(1);
     let widths = (0..top.titles.len()).map(|column| {
@@ -860,12 +897,12 @@ fn draw_top(
         .header(Row::new(top.titles.clone()).style(Style::new().fg(ACCENT).bold()))
         .row_highlight_style(Style::new().bg(SELECTED))
         .block(block);
-    let mut state = centered_state(rows.len(), selected, area);
+    let mut state = centered_state(rows.len(), selected, height);
     frame.render_stateful_widget(table, area, &mut state);
     state.offset()
 }
 
-fn draw_logs(frame: &mut Frame, logs: &LogView, area: Rect) {
+fn logs_title(logs: &LogView) -> Line<'static> {
     let mut title = vec![" Logs ".bold(), format!("{} ", logs.name).fg(LINKED)];
     title.extend(filter_label(&logs.filter));
     title.push(match (&logs.ended, logs.scroll) {
@@ -873,21 +910,28 @@ fn draw_logs(frame: &mut Frame, logs: &LogView, area: Rect) {
         (None, 0) => "following ".fg(Color::Green),
         (None, lines) => format!("-{lines} lines ").fg(MUTED),
     });
+    Line::from(title)
+}
+
+fn draw_logs(frame: &mut Frame, logs: &LogView, area: Rect) {
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(ACCENT))
-        .title(Line::from(title));
+        .title(logs_title(logs));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    draw_log_lines(frame, logs, inner);
+}
+
+fn draw_log_lines(frame: &mut Frame, logs: &LogView, area: Rect) {
     let visible = logs.visible();
-    let height = block.inner(area).height as usize;
+    let height = area.height as usize;
     let end = (visible.len() - logs.scroll.min(visible.len())).max(height.min(visible.len()));
     let lines: Vec<Line> = visible[end.saturating_sub(height)..end]
         .iter()
         .map(|line| log_line(&line.text, line.is_stderr))
         .collect();
-    frame.render_widget(
-        Paragraph::new(lines).scroll((0, logs.column)).block(block),
-        area,
-    );
+    frame.render_widget(Paragraph::new(lines).scroll((0, logs.column)), area);
 }
 
 fn log_line(text: &str, is_stderr: bool) -> Line<'static> {
@@ -939,33 +983,6 @@ fn draw_confirm(frame: &mut Frame, message: &str) {
 }
 
 fn draw_help(frame: &mut Frame) {
-    const HELP: [(&str, &str); 25] = [
-        ("", "General"),
-        ("Tab / Shift+Tab", "move focus"),
-        ("e", "expand the focused panel"),
-        ("+ / -", "zoom the graphs in / out"),
-        ("f", "freeze"),
-        ("Esc", "clear filter / collapse / unlink"),
-        ("q, Ctrl+C", "quit"),
-        ("", "Lists"),
-        ("↑↓ jk, PgUp PgDn, g G", "move"),
-        ("/", "filter"),
-        ("c m n", "sort by CPU, memory, name (again: reverse)"),
-        ("", "Containers"),
-        ("↑↓", "switch processes and graphs to the container"),
-        ("Enter / Esc", "toggle / show the whole host"),
-        ("l, →", "logs"),
-        ("s", "start / stop"),
-        ("r", "restart"),
-        ("D", "remove"),
-        ("a", "show stopped containers"),
-        ("u", "sort by creation time"),
-        ("", "Processes"),
-        ("x", "send SIGTERM"),
-        ("X", "send SIGKILL"),
-        ("p", "sort by PID"),
-        ("", "press any key to close"),
-    ];
     let area = popup(frame, 72, HELP.len() as u16 + 2);
     let lines: Vec<Line> = HELP
         .iter()
@@ -997,7 +1014,18 @@ mod tests {
 
     #[test]
     fn every_screen_renders_at_any_size() {
-        for (width, height) in [(1, 1), (20, 5), (80, 24), (100, 30), (200, 60)] {
+        for (width, height) in [
+            (1, 1),
+            (20, 5),
+            (60, 1),
+            (60, 2),
+            (80, 4),
+            (160, 6),
+            (160, 19),
+            (80, 24),
+            (100, 30),
+            (200, 60),
+        ] {
             let mut app = app();
             render(&mut app, width, height);
             for code in [
@@ -1043,13 +1071,16 @@ mod tests {
     }
 
     #[test]
-    fn graphs_are_laid_out_in_three_columns() {
+    fn graphs_are_laid_out_in_three_columns_below_the_lists() {
         let mut app = app();
         for has_temperatures in [false, true] {
             if has_temperatures {
                 app.system.as_mut().unwrap().temps = vec![("cpu".into(), 50.0)];
             }
             render(&mut app, 150, 50);
+            let top = |p| app.areas.iter().find(|(shown, _)| *shown == p).unwrap().1.y;
+            assert!(top(Panel::Processes) < top(Panel::Cpu));
+            assert!(top(Panel::Cpu) < top(Panel::Disk));
             let row = |panels: &[Panel]| -> Vec<_> {
                 let find = |p| app.areas.iter().find(|(shown, _)| shown == p).unwrap().1;
                 panels.iter().map(|p| (find(p).x, find(p).width)).collect()
