@@ -266,6 +266,8 @@ pub struct App {
     pub show_stopped: bool,
     /// プロセス一覧を親子関係のツリーで表示する。
     pub is_tree: bool,
+    /// プロセスの種類をNerd Fontsのアイコンで示す。
+    pub has_icons: bool,
     /// プロセス一覧とグラフに反映するコンテナ。一覧でカーソルを動かすと追従する。
     pub linked: Option<ContainerKey>,
     /// 低いペインでの常時表示。
@@ -313,6 +315,7 @@ impl App {
             process_list: ListState::new(),
             show_stopped,
             is_tree: false,
+            has_icons: true,
             linked: None,
             is_dock: false,
             is_pinned: false,

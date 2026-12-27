@@ -3,6 +3,7 @@ mod command;
 mod docker;
 mod event;
 mod format;
+mod icon;
 mod system;
 mod table;
 mod tree;
@@ -55,6 +56,10 @@ struct Cli {
     #[arg(short, long)]
     tree: bool,
 
+    /// プロセスのアイコンを表示しない（Nerd Fontがない端末向け）
+    #[arg(long)]
+    no_icons: bool,
+
     /// ホストの更新間隔（ミリ秒、250以上）
     #[arg(short, long, default_value_t = 1000, value_parser = clap::value_parser!(u64).range(250..))]
     interval: u64,
@@ -76,6 +81,7 @@ async fn main() -> Result<()> {
     let hub = DockerHub::spawn(&hosts, events_tx);
     let mut app = App::new(hosts, cli.all);
     app.is_tree = cli.tree;
+    app.has_icons = !cli.no_icons;
 
     let terminal = ratatui::init();
     let restore_terminal = std::panic::take_hook();
