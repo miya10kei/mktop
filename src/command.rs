@@ -52,6 +52,11 @@ pub fn summarize(args: &[String]) -> String {
 }
 
 pub fn summarize_line(line: &str) -> String {
+    // BusyBoxのpsは、プロセス名がコマンドと違うと「{node-MainThread} node …」のように前置きする
+    let line = line
+        .strip_prefix('{')
+        .and_then(|rest| rest.split_once("} "))
+        .map_or(line, |(_, command)| command);
     let args: Vec<_> = line.split_whitespace().map(str::to_string).collect();
     summarize(&args)
 }
@@ -71,7 +76,10 @@ fn summarize_shell(shell: &str, args: &[String]) -> String {
             None => break,
         }
     }
-    let words: Vec<_> = script.split_whitespace().map(str::to_string).collect();
+    let words: Vec<_> = script
+        .split_whitespace()
+        .map(|word| word.trim_matches(['\'', '"']).to_string())
+        .collect();
     let words = words.strip_prefix(&["exec".to_string()]).unwrap_or(&words);
     format!("{shell}: {}", shorten_all(words))
 }
@@ -229,6 +237,11 @@ mod tests {
             ),
             ("[kworker/0:1-events]", "[kworker/0:1-events]"),
             ("-zsh", "-zsh"),
+            (
+                "{node-MainThread} node /app/node_modules/.bin/playwright-mcp",
+                "node playwright-mcp",
+            ),
+            ("sh -c 'playwright-mcp'", "sh: playwright-mcp"),
             ("node", "node"),
             ("", ""),
         ] {

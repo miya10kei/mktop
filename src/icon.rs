@@ -1,4 +1,7 @@
-//! プロセスの種類を表すアイコン。Nerd Fontsの文字を使う。
+//! プロセスの種類を表すアイコン。
+//!
+//! 古いフォントでは、後から追加された字が漢字などに化ける。
+//! そのため、専用の字があっても、Nerd Fonts 3.0.0にない字は使わない。
 
 use ratatui::style::Color;
 
@@ -16,16 +19,15 @@ pub fn of(summary: &str) -> (char, Color) {
             .next()
             .is_some_and(|script| script.contains("claude-code"));
     if is_claude {
-        return ('\u{ec82}', Color::Indexed(173));
+        return ('\u{f069}', Color::Indexed(173));
     }
     match program {
-        "zsh" => ('\u{e957}', Color::Indexed(179)),
+        "zsh" => (SHELL.0, Color::Indexed(179)),
         "sh" | "bash" | "dash" | "ash" | "fish" => SHELL,
         "herdr" => ('\u{f0cc6}', Color::Indexed(255)),
-        "tmux" => ('\u{e94c}', Color::Indexed(71)),
+        "tmux" => ('\u{f0db}', Color::Indexed(71)),
         "node" | "tsx" | "npm" | "pnpm" | "yarn" => ('\u{e718}', Color::Indexed(113)),
-        "deno" => ('\u{e7c0}', Color::Indexed(255)),
-        "bun" => ('\u{e76f}', Color::Indexed(223)),
+        "deno" | "bun" => ('\u{e781}', Color::Indexed(221)),
         "python" | "uv" | "gunicorn" | "uvicorn" => ('\u{e73c}', Color::Indexed(221)),
         "ruby" => ('\u{e739}', Color::Indexed(167)),
         "perl" => ('\u{e769}', Color::Indexed(67)),
@@ -33,11 +35,10 @@ pub fn of(summary: &str) -> (char, Color) {
         "java" => ('\u{e738}', Color::Indexed(173)),
         "go" | "gopls" => ('\u{e724}', Color::Indexed(80)),
         "cargo" | "rustc" | "rust-analyzer" => ('\u{e7a8}', Color::Indexed(173)),
-        "nvim" => ('\u{e83a}', Color::Indexed(113)),
-        "vim" | "vi" => ('\u{e7c5}', Color::Indexed(71)),
+        "nvim" | "vim" | "vi" => ('\u{e7c5}', Color::Indexed(71)),
         "git" | "lazygit" => ('\u{e702}', Color::Indexed(202)),
         "gh" => ('\u{e709}', Color::Indexed(255)),
-        "ssh" | "sshd" | "ssh-agent" => ('\u{e8b1}', Color::Indexed(250)),
+        "ssh" | "sshd" | "ssh-agent" => ('\u{f08c0}', Color::Indexed(250)),
         "docker"
         | "dockerd"
         | "docker-proxy"
@@ -61,10 +62,10 @@ mod tests {
     #[test]
     fn icon_is_chosen_from_the_program_or_its_script() {
         let icon = |summary| of(summary).0;
-        assert_eq!(icon("claude --resume"), '\u{ec82}');
-        assert_eq!(icon("node @anthropic-ai/claude-code"), '\u{ec82}');
+        assert_eq!(icon("claude --resume"), '\u{f069}');
+        assert_eq!(icon("node @anthropic-ai/claude-code"), '\u{f069}');
         assert_eq!(icon("node mail-worker.js"), '\u{e718}');
-        assert_eq!(icon("-zsh"), '\u{e957}');
+        assert_eq!(icon("-zsh"), SHELL.0);
         assert_eq!(icon("nginx: worker process"), '\u{e776}');
         assert_eq!(icon("sh: gunicorn web"), SHELL.0);
         assert_eq!(icon("herdr"), '\u{f0cc6}');
