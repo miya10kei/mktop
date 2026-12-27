@@ -2,30 +2,53 @@ name: Release
 
 on:
   push:
-    tags: ["v*"]
+    branches: [main]
+  # 公開はせず、全環境でビルドできることだけを確かめる
+  pull_request:
+    paths: [.github/workflows/release.yml, Cargo.toml, Cargo.lock]
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
 
 env:
   CARGO_TERM_COLOR: always
   GH_TOKEN: ${{ github.token }}
   GH_REPO: ${{ github.repository }}
-  TAG: ${{ github.ref_name }}
 
 jobs:
-  draft:
+  prepare:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      is_new: ${{ steps.version.outputs.is_new }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: タグとCargo.tomlのバージョンが一致するか確認
-        run: grep -qx "version = \"${TAG#v}\"" Cargo.toml
-      - run: gh release create "$TAG" --draft --verify-tag --title "$TAG" --generate-notes
+      - name: Cargo.tomlのバージョンが未公開か確認
+        id: version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          is_draft=$(gh release view "v$version" --json isDraft --jq .isDraft 2>/dev/null || echo none)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "is_draft=$is_draft" >> "$GITHUB_OUTPUT"
+          if [ "$is_draft" = false ]; then echo is_new=false; else echo is_new=true; fi >> "$GITHUB_OUTPUT"
+      - name: 途中で失敗した下書きを消す
+        if: github.event_name == 'push' && steps.version.outputs.is_draft == 'true'
+        run: gh release delete "v${{ steps.version.outputs.version }}" --yes
+      - if: github.event_name == 'push' && steps.version.outputs.is_new == 'true'
+        run: gh release create "v${{ steps.version.outputs.version }}" --draft --target "$GITHUB_SHA" --title "v${{ steps.version.outputs.version }}" --generate-notes
 
   build:
-    needs: draft
+    needs: prepare
+    if: github.event_name == 'pull_request' || needs.prepare.outputs.is_new == 'true'
+    permissions:
+      contents: write
     strategy:
       matrix:
         include:
@@ -35,20 +58,25 @@ jobs:
           - { os: macos-latest, target: aarch64-apple-darwin, platform: macos-arm64 }
     runs-on: ${{ matrix.os }}
     env:
+      VERSION: ${{ needs.prepare.outputs.version }}
       TARGET: ${{ matrix.target }}
-      ARCHIVE: mktop-${{ github.ref_name }}-${{ matrix.platform }}.tar.gz
+      ARCHIVE: mktop-v${{ needs.prepare.outputs.version }}-${{ matrix.platform }}.tar.gz
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal && rustup default stable && rustup target add "$TARGET"
       - run: cargo build --release --locked --target "$TARGET"
-      - run: test "$("target/$TARGET/release/mktop" --version)" = "mktop ${TAG#v}"
+      - run: test "$("target/$TARGET/release/mktop" --version)" = "mktop $VERSION"
       - run: tar -czf "$ARCHIVE" -C "target/$TARGET/release" mktop
-      - run: gh release upload "$TAG" "$ARCHIVE"
+      - if: github.event_name == 'push'
+        run: gh release upload "v$VERSION" "$ARCHIVE"
 
   publish:
-    needs: build
+    needs: [prepare, build]
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - run: gh release edit "$TAG" --draft=false
+      - run: gh release edit "v${{ needs.prepare.outputs.version }}" --draft=false
