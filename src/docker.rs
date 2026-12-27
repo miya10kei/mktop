@@ -1,8 +1,8 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     ops::ControlFlow,
     sync::{
-        Arc, RwLock,
+        Arc, Mutex, RwLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -97,6 +97,7 @@ pub struct DockerHost {
     spec: String,
     client: RwLock<Option<Docker>>,
     ps_format: AtomicUsize,
+    cpu_times: Mutex<HashMap<String, CpuTimes>>,
 }
 
 impl DockerHost {
@@ -147,6 +148,7 @@ impl DockerHub {
                     spec: spec.clone(),
                     client: RwLock::new(None),
                     ps_format: AtomicUsize::new(0),
+                    cpu_times: Mutex::default(),
                 })
             })
             .collect();
@@ -472,7 +474,7 @@ async fn perform(host: &DockerHost, id: &str, action: ContainerAction) -> Result
 /// 使える`ps`の書式はDockerホストのOSで違う（Rancher DesktopのVMはBusyBox）ため、詳しい順に試す。
 const PS_FORMATS: [Option<&str>; 4] = [
     Some("-eo pid,ppid,pcpu,pmem,rss,stat,etime,args --sort=-pcpu"),
-    Some("-o pid,ppid,rss,stat,etime,args"),
+    Some("-o pid,ppid,rss,stat,etime,time,args"),
     Some("-o pid,ppid,rss,args"),
     None,
 ];
@@ -485,10 +487,14 @@ async fn top(host: &DockerHost, id: &str) -> Result<TopTable> {
         match client.top_processes(id, options).await {
             Ok(response) => {
                 host.ps_format.store(format, Ordering::Relaxed);
-                return Ok(normalize_top(
-                    response.titles.unwrap_or_default(),
-                    response.processes.unwrap_or_default(),
-                ));
+                let mut titles = response.titles.unwrap_or_default();
+                let mut rows = response.processes.unwrap_or_default();
+                let now = Instant::now();
+                let mut cpu_times = host.cpu_times.lock().unwrap();
+                cpu_times.retain(|_, times| times.is_fresh(now));
+                let times = cpu_times.entry(id.to_string()).or_default();
+                add_cpu_usage(&mut titles, &mut rows, times, now);
+                return Ok(normalize_top(titles, rows));
             }
             Err(bollard::errors::Error::DockerResponseServerError {
                 status_code: 500, ..
@@ -496,6 +502,91 @@ async fn top(host: &DockerHost, id: &str) -> Result<TopTable> {
             Err(error) => return Err(error.into()),
         }
     }
+}
+
+/// BusyBoxの`ps`には使用率がなく、累計時間も秒単位なので、この長さの差分から計算する。
+const CPU_WINDOW: Duration = Duration::from_secs(10);
+const CPU_TIMES_TTL: Duration = Duration::from_secs(60);
+
+/// 1つのコンテナの、プロセスごとの累計CPU時間の履歴。
+#[derive(Default)]
+struct CpuTimes(VecDeque<(Instant, HashMap<String, u64>)>);
+
+impl CpuTimes {
+    fn is_fresh(&self, now: Instant) -> bool {
+        self.0
+            .back()
+            .is_some_and(|(at, _)| now.duration_since(*at) < CPU_TIMES_TTL)
+    }
+
+    /// 今回の値を加え、差分をとる相手（`CPU_WINDOW`以上前で最も新しい値）を先頭に残す。
+    fn push(&mut self, now: Instant, times: HashMap<String, u64>) {
+        self.0.push_back((now, times));
+        while self
+            .0
+            .get(1)
+            .is_some_and(|(at, _)| now.duration_since(*at) >= CPU_WINDOW)
+        {
+            self.0.pop_front();
+        }
+    }
+
+    fn recent_usage(&self, now: Instant, pid: &str, time: u64) -> Option<f64> {
+        let (at, times) = self.0.front()?;
+        let elapsed = now.duration_since(*at);
+        let used = time.checked_sub(*times.get(pid)?)?;
+        (elapsed >= CPU_WINDOW).then(|| used as f64 / elapsed.as_secs_f64() * 100.0)
+    }
+}
+
+/// 使用率の列がない結果に、累計時間から求めた列を加える。
+/// 直近の値を求められないプロセスは、起動してからの平均に`~`を付けて示す。
+fn add_cpu_usage(
+    titles: &mut [String],
+    rows: &mut [Vec<String>],
+    history: &mut CpuTimes,
+    now: Instant,
+) {
+    let column = |title: &str| titles.iter().position(|t| t == title);
+    let (Some(pid), Some(time), None) = (column("PID"), column("TIME"), column("%CPU")) else {
+        return;
+    };
+    let elapsed = column("ELAPSED");
+    let cell = |row: &[String], column: usize| row.get(column).and_then(|c| parse_elapsed(c));
+    let times = rows
+        .iter()
+        .filter_map(|row| match cell(row, time)? {
+            (time, 1) => Some((row[pid].clone(), time)),
+            _ => None,
+        })
+        .collect();
+    history.push(now, times);
+
+    let usage = |row: &[String]| {
+        let (time, precision) = cell(row, time)?;
+        let recent = history.recent_usage(now, &row[pid], time);
+        if let Some(usage) = recent.filter(|_| precision == 1) {
+            return Some((usage, ""));
+        }
+        let (age, _) = cell(row, elapsed?)?;
+        let mark = if age > CPU_WINDOW.as_secs() { "~" } else { "" };
+        Some((time as f64 / age.max(1) as f64 * 100.0, mark))
+    };
+    let usages: HashMap<_, _> = rows
+        .iter()
+        .filter_map(|row| Some((row[pid].clone(), usage(row)?)))
+        .collect();
+    let value = |row: &[String]| usages.get(&row[pid]).map_or(-1.0, |(usage, _)| *usage);
+    rows.sort_by(|a, b| value(b).total_cmp(&value(a)));
+    for row in rows.iter_mut() {
+        let text = usages
+            .get(&row[pid])
+            .map_or("-".into(), |(usage, mark)| format!("{mark}{usage:.0}"));
+        if let Some(cell) = row.get_mut(time) {
+            *cell = text;
+        }
+    }
+    titles[time] = "%CPU".into();
 }
 
 fn normalize_top(mut titles: Vec<String>, mut rows: Vec<Vec<String>>) -> TopTable {
@@ -519,7 +610,7 @@ fn normalize_top(mut titles: Vec<String>, mut rows: Vec<Vec<String>>) -> TopTabl
             Some(label.into())
         }),
         ("ELAPSED", "UPTIME", |cell| {
-            parse_elapsed(cell).map(crate::format::duration)
+            parse_elapsed(cell).map(|(secs, _)| crate::format::duration(secs))
         }),
     ];
     for (from, to, convert) in columns {
@@ -536,13 +627,20 @@ fn normalize_top(mut titles: Vec<String>, mut rows: Vec<Vec<String>>) -> TopTabl
     TopTable { titles, rows }
 }
 
-/// `ps`の`[[日-]時:]分:秒`を秒に直す。
-fn parse_elapsed(text: &str) -> Option<u64> {
+/// `ps`の`[[日-]時:]分:秒`を秒に直し、値の刻み（秒）とともに返す。
+/// BusyBoxは、1時間以上を`3h20`、1日以上を`2d03`と略す。
+fn parse_elapsed(text: &str) -> Option<(u64, u64)> {
+    let number = |text: &str| text.trim().parse::<u64>().ok();
+    for (unit, major, minor) in [('h', 3600, 60), ('d', 86400, 3600)] {
+        if let Some((left, right)) = text.split_once(unit) {
+            return Some((number(left)? * major + number(right)? * minor, minor));
+        }
+    }
     let (days, clock) = text.split_once('-').unwrap_or(("0", text));
-    let seconds = clock.split(':').try_fold(0, |total, part| {
-        Some(total * 60 + part.parse::<u64>().ok()?)
-    })?;
-    Some(days.parse::<u64>().ok()? * 86400 + seconds)
+    let seconds = clock
+        .split(':')
+        .try_fold(0, |total, part| Some(total * 60 + number(part)?))?;
+    Some((number(days)? * 86400 + seconds, 1))
 }
 
 async fn follow_logs(
@@ -716,12 +814,53 @@ mod tests {
             row("Ss+", "01:05"),
             row("D", "2-03:04:05"),
             row("?", "3h20"),
+            row("?", "unknown"),
         ];
         let table = normalize_top(titles, rows);
         assert_eq!(table.titles, ["STATE", "UPTIME"]);
         assert_eq!(table.rows[0], ["sleep", "1m 5s"]);
         assert_eq!(table.rows[1], ["disk", "2d 3h"]);
-        assert_eq!(table.rows[2], ["?", "3h20"]);
+        assert_eq!(table.rows[2], ["?", "3h 20m"]);
+        assert_eq!(table.rows[3], ["?", "unknown"]);
+    }
+
+    #[test]
+    fn cpu_usage_is_derived_from_the_cumulative_time() {
+        let start = Instant::now();
+        let mut history = CpuTimes::default();
+        let mut usage = |secs, rows: &[[&str; 3]]| {
+            let mut titles = ["PID", "ELAPSED", "TIME"].map(String::from);
+            let mut rows: Vec<_> = rows.iter().map(|r| r.map(String::from).to_vec()).collect();
+            let now = start + Duration::from_secs(secs);
+            add_cpu_usage(&mut titles, &mut rows, &mut history, now);
+            assert_eq!(titles[2], "%CPU");
+            let rows = rows.iter().map(|row| format!("{} {}", row[0], row[2]));
+            rows.collect::<Vec<_>>()
+        };
+        let first = usage(0, &[["1", "50:00", "0:30"], ["2", "10h00", "1h00"]]);
+        assert_eq!(first, ["2 ~10", "1 ~1"]);
+        usage(4, &[["1", "50:04", "0:31"]]);
+        let recent = usage(
+            10,
+            &[
+                ["1", "50:10", "0:35"],
+                ["2", "10h00", "1h00"],
+                ["3", "0:02", "0:02"],
+                ["4", "0:02", "?"],
+            ],
+        );
+        assert_eq!(recent, ["3 100", "1 50", "2 ~10", "4 -"]);
+        // 4秒の値が比較の相手になる
+        assert_eq!(usage(14, &[["1", "50:14", "0:36"]]), ["1 50"]);
+    }
+
+    #[test]
+    fn cpu_usage_reported_by_ps_is_kept() {
+        let mut titles = ["PID", "%CPU", "TIME"].map(String::from);
+        let mut rows = vec![["1", "2.5", "0:30"].map(String::from).to_vec()];
+        let now = Instant::now();
+        add_cpu_usage(&mut titles, &mut rows, &mut CpuTimes::default(), now);
+        assert_eq!(rows[0], ["1", "2.5", "0:30"]);
     }
 
     #[test]

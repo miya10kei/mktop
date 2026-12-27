@@ -84,6 +84,7 @@ struct Collector {
     components: Option<Components>,
     users: Users,
     container_ids: HashMap<(u32, u64), String>,
+    own_container: Option<String>,
     last_refresh: Instant,
 }
 
@@ -96,6 +97,7 @@ impl Collector {
             components: Components::new_with_refreshed_list().ok(),
             users: Users::new_with_refreshed_list()?,
             container_ids: HashMap::new(),
+            own_container: own_container_id(),
             last_refresh: Instant::now(),
         };
         collector.refresh();
@@ -210,7 +212,14 @@ impl Collector {
             .map(|process| {
                 let key = (process.pid().as_u32(), process.start_time());
                 // コンテナのPID 1はcgroup参加前に見えることがあるため、未検出の結果は保持せず毎回読み直す
-                let container_id = previous.remove(&key).or_else(|| read_container_id(key.0));
+                let container_id = previous.remove(&key).or_else(|| {
+                    let cgroup = read_cgroup(key.0)?;
+                    parse_container_id(&cgroup).or_else(|| {
+                        self.own_container
+                            .clone()
+                            .filter(|_| is_own_cgroup(&cgroup))
+                    })
+                });
                 if let Some(id) = &container_id {
                     container_ids.insert(key, id.clone());
                 }
@@ -348,17 +357,35 @@ fn is_virtual_interface(name: &str) -> bool {
     PREFIXES.iter().any(|prefix| name.starts_with(prefix))
 }
 
-#[cfg(target_os = "linux")]
-fn read_container_id(pid: u32) -> Option<String> {
-    parse_container_id(&std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?)
+/// Linux以外では`/proc`がなく、常に`None`になる。
+fn read_cgroup(pid: u32) -> Option<String> {
+    std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()
 }
 
-#[cfg(not(target_os = "linux"))]
-fn read_container_id(_pid: u32) -> Option<String> {
-    None
+/// cgroupの名前空間が分かれたコンテナの中では、自分のcgroupにコンテナIDが現れない。
+/// ホスト名は`--net=host`などで変わるため、Dockerが`/etc`にマウントするファイルの出所から調べる。
+fn own_container_id() -> Option<String> {
+    if parse_container_id(&read_cgroup(std::process::id())?).is_some() {
+        return None;
+    }
+    parse_own_container_id(&std::fs::read_to_string("/proc/self/mountinfo").ok()?)
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_own_container_id(mountinfo: &str) -> Option<String> {
+    mountinfo.lines().find_map(|line| {
+        let mut fields = line.split(' ').skip(3);
+        let (root, target) = (fields.next()?, fields.next()?);
+        ["/etc/hostname", "/etc/hosts", "/etc/resolv.conf"]
+            .contains(&target)
+            .then(|| parse_container_id(root))?
+    })
+}
+
+/// 名前空間の外にあるcgroupは、`/..`で始まるパスになる。
+fn is_own_cgroup(cgroup: &str) -> bool {
+    !cgroup.contains(":/..")
+}
+
 fn parse_container_id(cgroup: &str) -> Option<String> {
     cgroup
         .split(|c: char| !c.is_ascii_alphanumeric())
@@ -387,6 +414,20 @@ mod tests {
     fn host_process_has_no_container_id() {
         assert_eq!(parse_container_id("0::/user.slice/user-1000.slice\n"), None);
         assert_eq!(parse_container_id("0::/\n"), None);
+    }
+
+    #[test]
+    fn own_container_is_found_from_the_files_docker_mounts() {
+        let id = "0123456789abcdef".repeat(4);
+        let other = "f".repeat(64);
+        let mountinfo = format!(
+            "10 1 0:48 / / rw - overlay overlay rw\n\
+             11 1 254:0 /var/lib/docker/containers/{other}/mounts/shm /dev/shm rw - ext4 /dev/vda rw\n\
+             12 1 254:0 /docker/containers/{id}/hostname /etc/hostname rw - ext4 /dev/vda rw\n"
+        );
+        assert_eq!(parse_own_container_id(&mountinfo), Some(id));
+        assert!(is_own_cgroup("0::/\n"));
+        assert!(!is_own_cgroup("0::/../../user.slice\n"));
     }
 
     #[test]
