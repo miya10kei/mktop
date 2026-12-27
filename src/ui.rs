@@ -20,6 +20,7 @@ use crate::{
     command,
     event::TopTable,
     format::{bytes, duration, rate},
+    icon,
 };
 
 const ACCENT: Color = Color::Cyan;
@@ -782,11 +783,14 @@ fn filter_label(filter: &str) -> Option<Span<'static>> {
     (!filter.is_empty()).then(|| format!("/{filter} ").fg(Color::Yellow))
 }
 
-fn command_cell(prefix: &str, summary: String) -> Cell<'static> {
-    Cell::new(Line::from(vec![
-        prefix.to_string().fg(MUTED),
-        summary.into(),
-    ]))
+fn command_cell(app: &App, prefix: &str, summary: String) -> Cell<'static> {
+    let mut spans = vec![prefix.to_string().fg(MUTED)];
+    if app.has_icons {
+        let (icon, color) = icon::of(&summary);
+        spans.push(format!("{icon} ").fg(color));
+    }
+    spans.push(summary.into());
+    Cell::new(Line::from(spans))
 }
 
 fn state_cell(state: &str) -> Cell<'static> {
@@ -815,7 +819,7 @@ fn process_columns<'a>() -> Vec<Column<ProcessRow<'a>>> {
             sort: Some(SortBy::Name),
             right: false,
             min_width: 0,
-            cell: |_, p| command_cell(&p.prefix, p.summary.clone()),
+            cell: |app, p| command_cell(app, &p.prefix, p.summary.clone()),
         },
         Column {
             label: "CPU%",
@@ -987,7 +991,7 @@ fn draw_top(
     let body = rows.iter().map(|(prefix, row)| {
         Row::new(columns.iter().map(|column| {
             if *column == command {
-                command_cell(prefix, command::summarize_line(&text(row, command)))
+                command_cell(app, prefix, command::summarize_line(&text(row, command)))
             } else if top.titles[*column] == "STATE" {
                 state_cell(&text(row, *column))
             } else {
