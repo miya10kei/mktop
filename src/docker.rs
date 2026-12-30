@@ -65,8 +65,9 @@ pub struct ContainerStats {
     pub cpu_limit: f64,
     pub mem: u64,
     pub mem_limit: u64,
-    pub net_rx: f64,
-    pub net_tx: f64,
+    /// `--network host`などでは、Dockerがコンテナごとの通信量を返さないため`None`になる。
+    pub net_rx: Option<f64>,
+    pub net_tx: Option<f64>,
     pub disk_read: f64,
     pub disk_write: f64,
 }
@@ -83,6 +84,13 @@ pub enum ContainerAction {
     Stop,
     Restart,
     Remove,
+}
+
+impl ContainerStats {
+    /// 受信と送信の合計。
+    pub fn net(&self) -> Option<f64> {
+        Some(self.net_rx? + self.net_tx?)
+    }
 }
 
 impl ContainerAction {
@@ -414,8 +422,8 @@ async fn watch_stats(
 
 #[derive(Clone, Copy, Debug, Default)]
 struct IoTotals {
-    rx: u64,
-    tx: u64,
+    /// 受信と送信のバイト数
+    net: Option<(u64, u64)>,
     read: u64,
     write: u64,
 }
@@ -424,8 +432,9 @@ impl From<&ContainerStatsResponse> for IoTotals {
     fn from(response: &ContainerStatsResponse) -> Self {
         let mut totals = Self::default();
         for network in response.networks.iter().flat_map(HashMap::values) {
-            totals.rx += network.rx_bytes.unwrap_or(0);
-            totals.tx += network.tx_bytes.unwrap_or(0);
+            let (rx, tx) = totals.net.get_or_insert_default();
+            *rx += network.rx_bytes.unwrap_or(0);
+            *tx += network.tx_bytes.unwrap_or(0);
         }
         let entries = response
             .blkio_stats
@@ -472,19 +481,19 @@ fn compute_stats(
         .unwrap_or(0)
         .saturating_sub(cache);
 
-    let rate = |select: fn(&IoTotals) -> u64| {
-        select(&totals).saturating_sub(select(&previous)) as f64 / secs.max(f64::EPSILON)
-    };
+    let rate =
+        |total: u64, previous: u64| total.saturating_sub(previous) as f64 / secs.max(f64::EPSILON);
+    let net = totals.net.zip(previous.net);
     Some(ContainerStats {
         cpu: cpu_delta as f64 / system_delta as f64 * online_cpus as f64 * 100.0,
         online_cpus,
         cpu_limit: online_cpus as f64,
         mem,
         mem_limit: memory.and_then(|m| m.limit).unwrap_or(0),
-        net_rx: rate(|t| t.rx),
-        net_tx: rate(|t| t.tx),
-        disk_read: rate(|t| t.read),
-        disk_write: rate(|t| t.write),
+        net_rx: net.map(|(total, previous)| rate(total.0, previous.0)),
+        net_tx: net.map(|(total, previous)| rate(total.1, previous.1)),
+        disk_read: rate(totals.read, previous.read),
+        disk_write: rate(totals.write, previous.write),
     })
 }
 
@@ -792,7 +801,7 @@ mod tests {
         let response = response();
         let totals = IoTotals::from(&response);
         let previous = IoTotals {
-            rx: 100,
+            net: Some((100, 0)),
             ..Default::default()
         };
         let stats = compute_stats(
@@ -804,7 +813,25 @@ mod tests {
         .unwrap();
         assert!((stats.cpu - 80.0).abs() < 1e-9);
         assert_eq!(stats.mem, 600);
-        assert_eq!(stats.net_rx, 200.0);
+        assert_eq!(stats.net_rx, Some(200.0));
+    }
+
+    #[test]
+    fn missing_networks_are_not_reported_as_zero_traffic() {
+        let precpu = cpu(100, Some(1_000)).unwrap();
+        let io = IoTotals::default();
+        for networks in [None, Some(HashMap::new())] {
+            let mut response = response();
+            response.networks = networks;
+            let totals = IoTotals::from(&response);
+            let stats = compute_stats(&response, &precpu, totals, (3.0, io)).unwrap();
+            assert_eq!(stats.net(), None);
+        }
+        // 途中でネットワークにつないだとき、それまでの累計を速度として扱わない
+        let response = response();
+        let totals = IoTotals::from(&response);
+        let stats = compute_stats(&response, &precpu, totals, (3.0, io)).unwrap();
+        assert_eq!(stats.net(), None);
     }
 
     #[test]

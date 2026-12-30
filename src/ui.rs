@@ -321,12 +321,15 @@ fn to_points(values: impl Iterator<Item = (Instant, f64)>, now: Instant, window:
         .collect()
 }
 
-fn linked_series(app: &App, value: impl Fn(&ContainerStats) -> f64) -> Option<Series> {
+fn linked_series<V: Into<Option<f64>>>(
+    app: &App,
+    value: impl Fn(&ContainerStats) -> V,
+) -> Option<Series> {
     let container = app.linked_container()?;
     let values = container
         .history
         .iter()
-        .map(|(at, stats)| (*at, value(stats)));
+        .filter_map(|(at, stats)| Some((*at, value(stats).into()?)));
     let points = to_points(values, latest(app), app.window as f64);
     Some(Series::new(container.summary.name.clone(), LINKED, points))
 }
@@ -476,8 +479,9 @@ fn usage_legend(series: &Series, fraction: impl Fn(f64) -> Option<String>) -> Sp
 }
 
 fn legend(series: &Series, format: fn(f64) -> String) -> Span<'static> {
-    let latest = series.points.last().map_or(0.0, |(_, y)| *y);
-    format!("{} {} ", series.name, format(latest)).fg(series.color)
+    let latest = series.points.last();
+    let latest = latest.map_or("-".into(), |(_, y)| format(*y));
+    format!("{} {latest} ", series.name).fg(series.color)
 }
 
 fn draw_memory(frame: &mut Frame, app: &App, area: Rect) {
@@ -513,7 +517,7 @@ fn draw_network(frame: &mut Frame, app: &App, area: Rect) {
         Series::new("↓", Color::Green, points(app, |s| s.net_rx)),
         Series::new("↑", Color::Yellow, points(app, |s| s.net_tx)),
     ];
-    series.extend(linked_series(app, |s| s.net_rx + s.net_tx));
+    series.extend(linked_series(app, ContainerStats::net));
     draw_rates(frame, app, Panel::Network, "Network", area, &series);
 }
 
@@ -682,6 +686,11 @@ fn stat_cell(container: &Container, text: impl Fn(&ContainerStats) -> String) ->
     right(container.stats.as_ref().map_or("-".into(), text))
 }
 
+/// 値が取れないときは、通信がない`0B/s`と区別する。
+fn measured_rate(value: Option<f64>) -> String {
+    value.map_or("-".into(), rate)
+}
+
 fn container_columns(has_many_hosts: bool) -> Vec<Column<Container>> {
     let mut columns = vec![
         Column {
@@ -742,7 +751,7 @@ fn container_columns(has_many_hosts: bool) -> Vec<Column<Container>> {
             sort: None,
             right: true,
             min_width: 0,
-            cell: |_, c, _| stat_cell(c, |s| rate(s.net_rx)),
+            cell: |_, c, _| stat_cell(c, |s| measured_rate(s.net_rx)),
         },
         Column {
             label: "NET↑",
@@ -750,7 +759,7 @@ fn container_columns(has_many_hosts: bool) -> Vec<Column<Container>> {
             sort: None,
             right: true,
             min_width: 0,
-            cell: |_, c, _| stat_cell(c, |s| rate(s.net_tx)),
+            cell: |_, c, _| stat_cell(c, |s| measured_rate(s.net_tx)),
         },
         Column {
             label: "DISK R",
