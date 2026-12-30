@@ -11,6 +11,10 @@ const STRIP_HEIGHT: u16 = 2;
 const THREE_COLUMNS_WIDTH: u16 = 110;
 const HISTORY_WIDTH: u16 = 14;
 const STRIP_GRAPH_WIDTH: usize = 14;
+/// 「1023M/15.7G」が収まる幅。
+const FRACTION_WIDTH: u16 = 11;
+/// グラフがこの幅より狭くなるときは、「使用量/全体」を表示しない。
+const MIN_GRAPH_WIDTH: u16 = 6;
 
 pub fn fits(area: Rect) -> bool {
     area.height <= MAX_HEIGHT && area.width >= MIN_WIDTH
@@ -280,6 +284,8 @@ fn draw_owner(frame: &mut Frame, app: &App, area: Rect, name: &str) {
 struct Metric {
     label: &'static str,
     value: String,
+    /// 使用率の内訳（使用量/全体）
+    fraction: Option<String>,
     color: Color,
     graph: Option<(Points, f64)>,
 }
@@ -292,23 +298,32 @@ fn metrics(app: &App) -> Vec<Metric> {
     let usage = |label, points: Points| Metric {
         label,
         value: format!("{:.0}%", last(&points)),
+        fraction: None,
         color: usage_color(last(&points)),
         graph: Some((points, 100.0)),
     };
     let flow = |label, points: Points| Metric {
         label,
         value: rate(last(&points)),
+        fraction: None,
         color: Color::Green,
         graph: Some((points, 1024.0 * 1024.0)),
     };
     let mut metrics = vec![
-        usage("CPU", points(app, |s| s.cpu)),
-        usage("MEM", points(app, |s| s.mem)),
+        Metric {
+            fraction: Some(cores_used(system.cpu, system.cores.len())),
+            ..usage("CPU", points(app, |s| s.cpu))
+        },
+        Metric {
+            fraction: Some(bytes_used(system.mem_used, system.mem_total)),
+            ..usage("MEM", points(app, |s| s.mem))
+        },
         flow("NET", points(app, |s| s.net_rx + s.net_tx)),
         flow("DISK", points(app, |s| s.disk_read + s.disk_write)),
         Metric {
             label: "LOAD",
             value: format!("{:.1}/{}", system.load[0], system.cores.len()),
+            fraction: None,
             color: usage_color(system.load[0] / system.cores.len().max(1) as f64 * 100.0),
             graph: None,
         },
@@ -321,6 +336,7 @@ fn metrics(app: &App) -> Vec<Metric> {
         metrics.push(Metric {
             label: "/",
             value: format!("{used:.0}%"),
+            fraction: None,
             color: usage_color(used),
             graph: None,
         });
@@ -329,6 +345,7 @@ fn metrics(app: &App) -> Vec<Metric> {
         metrics.push(Metric {
             label: "TEMP",
             value: format!("{celsius:.0}°C"),
+            fraction: None,
             color: usage_color(*celsius as f64),
             graph: None,
         });
@@ -355,7 +372,12 @@ fn alert_line(app: &App) -> Option<Line<'static>> {
 
 fn draw_host(frame: &mut Frame, app: &App, area: Rect) {
     let rows = area.height.saturating_sub(2) as usize;
-    let graph_width = area.width.saturating_sub(17) as usize;
+    let mut graph_width = area.width.saturating_sub(17);
+    let has_fractions = graph_width >= FRACTION_WIDTH + 2 + MIN_GRAPH_WIDTH;
+    if has_fractions {
+        graph_width -= FRACTION_WIDTH + 2;
+    }
+    let graph_width = graph_width as usize;
     let mut metrics = metrics(app);
     let graphs = metrics.iter().filter(|m| m.graph.is_some()).count().max(1);
     let graph_height = (rows / graphs).max(1);
@@ -374,15 +396,24 @@ fn draw_host(frame: &mut Frame, app: &App, area: Rect) {
             None => vec![String::new()],
         };
         for (index, graph) in graph.into_iter().enumerate() {
-            let (label, value) = match index {
-                0 => (metric.label, metric.value.as_str()),
-                _ => ("", ""),
+            let (label, value, fraction) = match index {
+                0 => (
+                    metric.label,
+                    metric.value.as_str(),
+                    metric.fraction.as_deref().unwrap_or_default(),
+                ),
+                _ => ("", "", ""),
             };
-            lines.push(Line::from(vec![
+            let mut line = vec![
                 format!("{label:<5}").fg(MUTED),
                 format!("{value:>8}  ").fg(metric.color),
-                graph.fg(metric.color),
-            ]));
+            ];
+            if has_fractions {
+                let width = FRACTION_WIDTH as usize;
+                line.push(format!("{fraction:>width$}  ").into());
+            }
+            line.push(graph.fg(metric.color));
+            lines.push(Line::from(line));
         }
         false
     });
@@ -409,6 +440,9 @@ fn draw_strip(frame: &mut Frame, app: &App, area: Rect) {
     for metric in metrics(app) {
         host.push(format!("{} ", metric.label).fg(MUTED));
         host.push(format!("{} ", metric.value).fg(metric.color));
+        if let Some(fraction) = metric.fraction.filter(|_| area.height > 1) {
+            host.push(format!("{fraction} ").into());
+        }
         if let Some((points, floor)) = metric.graph.filter(|_| area.height > 1) {
             let graph = line_graph(&points, app, (STRIP_GRAPH_WIDTH, 1), floor);
             host.push(graph.concat().fg(metric.color));
@@ -520,6 +554,20 @@ mod tests {
             render(&mut app, width, 8);
             let widths: Vec<_> = app.areas.iter().map(|(_, area)| area.width).collect();
             assert_eq!(widths, expected);
+        }
+    }
+
+    #[test]
+    fn host_shows_what_the_percentage_is_of() {
+        let mut app = app();
+        let system = app.system.as_ref().unwrap();
+        let cpu = cores_used(system.cpu, system.cores.len());
+        let mem = bytes_used(system.mem_used, system.mem_total);
+        for (width, height, is_shown) in [(160, 8, true), (110, 8, true), (60, 8, false)] {
+            let screen = render(&mut app, width, height);
+            let row = |label: &str| screen.iter().find(|row| row.contains(label)).unwrap();
+            assert_eq!(row("CPU  ").contains(&cpu), is_shown, "{screen:#?}");
+            assert_eq!(row("MEM  ").contains(&mem), is_shown, "{screen:#?}");
         }
     }
 
