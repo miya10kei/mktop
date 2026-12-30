@@ -8,7 +8,6 @@ const MAX_HEIGHT: u16 = 19;
 const MIN_WIDTH: u16 = 50;
 const STRIP_HEIGHT: u16 = 2;
 const THREE_COLUMNS_WIDTH: u16 = 110;
-const HISTORY_WIDTH: u16 = 14;
 const STRIP_GRAPH_WIDTH: usize = 14;
 /// 「12.3/16 cores」が収まる幅。
 const FRACTION_WIDTH: u16 = 13;
@@ -122,36 +121,37 @@ fn draw_containers(frame: &mut Frame, app: &App, area: Rect) -> usize {
         app.container_list.sort,
         app.container_list.selection.index(),
     );
-    let columns = container_columns(app.hosts.len() > 1, area.width);
+    let mut columns = container_columns(app.hosts.len() > 1);
+    fit_container_columns(&mut columns, &rows, area.width);
     draw_table(frame, app, area, Block::new(), &columns, &rows, list)
 }
 
-fn container_columns(has_many_hosts: bool, width: u16) -> Vec<Column<Container>> {
-    let mut columns = super::container_columns(has_many_hosts, width);
+fn container_columns(has_many_hosts: bool) -> Vec<Column<Container>> {
+    let mut columns = super::container_columns(has_many_hosts);
     columns.retain(|c| matches!(c.label, "NAME" | "CPU%" | "CORES" | "MEM" | "HOST"));
     columns.insert(
         4,
         Column {
             label: "NET",
-            width: Constraint::Length(8),
+            width: Constraint::Length(7),
             sort: None,
             right: true,
-            min_width: 52,
-            cell: |_, c| stat_cell(c, |s| rate(s.net_rx + s.net_tx)),
+            min_width: 0,
+            cell: |_, c, _| stat_cell(c, |s| rate(s.net_rx + s.net_tx)),
         },
     );
     columns.insert(
         5,
         Column {
             label: "CPU HISTORY",
-            width: Constraint::Length(HISTORY_WIDTH),
+            width: Constraint::Fill(1),
             sort: None,
             right: false,
-            min_width: 66,
-            cell: |app, c| {
+            min_width: 0,
+            cell: |app, c, width| {
                 let is_linked = app.linked.as_ref() == Some(&c.key);
                 let color = if is_linked { LINKED } else { MUTED };
-                Cell::new(container_graph(app, &c.history, HISTORY_WIDTH as usize)).fg(color)
+                Cell::new(container_graph(app, &c.history, width as usize)).fg(color)
             },
         },
     );
@@ -601,8 +601,8 @@ mod tests {
         app.on_event(crate::event::Event::Stats { key, stats });
         for (width, height, cores, mem) in [
             (130, 8, true, true),
-            (110, 8, false, true),
-            (60, 8, false, false),
+            (110, 8, true, true),
+            (60, 8, false, true),
             (150, 2, true, true),
             (160, 40, true, true),
         ] {
@@ -610,6 +610,33 @@ mod tests {
             assert_eq!(screen.contains("0.5/1.5"), cores, "{screen}");
             assert_eq!(screen.contains("100M/512M"), mem, "{screen}");
         }
+    }
+
+    #[test]
+    fn name_column_is_as_wide_as_the_names() {
+        let mut app = app();
+        for (width, height) in [(145, 8), (210, 8), (150, 42), (200, 42)] {
+            let screen = render(&mut app, width, height);
+            let row = screen.iter().find(|row| row.contains("CPU%")).unwrap();
+            let name = row.split("NAME").nth(1).unwrap().split("CPU%").next();
+            assert!(name.unwrap().chars().count() <= 8, "{row}");
+        }
+        let long = "a-very-long-container-name";
+        let mut summary = app.visible_containers()[0].summary.clone();
+        summary.name = long.into();
+        let containers = vec![summary];
+        app.on_event(crate::event::Event::Containers {
+            host: 0,
+            containers,
+        });
+        for (width, height) in [(210, 8), (200, 42)] {
+            assert!(render(&mut app, width, height).join("\n").contains(long));
+        }
+        let narrow = render(&mut app, 145, 8).join("\n");
+        assert!(
+            narrow.contains("a-very-long-c") && narrow.contains("CORES"),
+            "{narrow}"
+        );
     }
 
     #[test]
