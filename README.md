@@ -54,6 +54,16 @@ mktop --no-docker                         # ホストだけを監視
 | `--no-docker` | Dockerに接続しない |
 | `-i, --interval <ミリ秒>` | ホストの更新間隔（既定は1000） |
 
+## シェルの補完
+
+`mktop completion <シェル>`が補完スクリプトを出力する。`bash`・`zsh`・`fish`・`elvish`・`powershell`に対応する。
+
+```sh
+source <(mktop completion zsh)            # ~/.zshrc（compinitより後に書く）
+source <(mktop completion bash)           # ~/.bashrc
+mktop completion fish | source            # ~/.config/fish/config.fish
+```
+
 ## ターミナル下部での常時表示
 
 高さが19行以下（幅50以上）のペインでは、常時表示用の画面に自動で切り替わる。ペインを広げると全画面表示に戻る。

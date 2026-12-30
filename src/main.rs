@@ -16,7 +16,8 @@ use std::{
 };
 
 use anyhow::{Result, bail};
-use clap::Parser;
+use clap::{CommandFactory, Parser, Subcommand, ValueHint};
+use clap_complete::Shell;
 use crossterm::{
     event::{
         DisableMouseCapture, EnableMouseCapture, Event as TermEvent, EventStream, KeyEventKind,
@@ -38,10 +39,13 @@ const EVENT_BUFFER: usize = 1024;
 
 /// ホストとDockerコンテナを1画面で監視するTUIシステムモニター
 #[derive(Parser)]
-#[command(version)]
+#[command(version, args_conflicts_with_subcommands = true)]
 struct Cli {
+    #[command(subcommand)]
+    subcommand: Option<CliCommand>,
+
     /// 接続するDockerホスト。複数指定可（local, unix://, tcp://, ssh://user@host）
-    #[arg(short = 'H', long = "host", default_value = "local")]
+    #[arg(short = 'H', long = "host", default_value = "local", value_hint = ValueHint::Other)]
     hosts: Vec<String>,
 
     /// 停止中のコンテナも表示する
@@ -61,13 +65,26 @@ struct Cli {
     no_icons: bool,
 
     /// ホストの更新間隔（ミリ秒、250以上）
-    #[arg(short, long, default_value_t = 1000, value_parser = clap::value_parser!(u64).range(250..))]
+    #[arg(short, long, default_value_t = 1000, value_parser = clap::value_parser!(u64).range(250..), value_hint = ValueHint::Other)]
     interval: u64,
+}
+
+#[derive(Subcommand)]
+enum CliCommand {
+    /// シェルの補完スクリプトを出力する
+    Completion {
+        /// 対象のシェル
+        shell: Shell,
+    },
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Some(CliCommand::Completion { shell }) = cli.subcommand {
+        clap_complete::generate(shell, &mut Cli::command(), "mktop", &mut stdout());
+        return Ok(());
+    }
     if !stdout().is_terminal() {
         bail!("mktop must run in a terminal");
     }
@@ -165,4 +182,27 @@ async fn shutdown_signal() {
 #[cfg(not(unix))]
 async fn shutdown_signal() {
     std::future::pending().await
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::ValueEnum;
+
+    use super::*;
+
+    #[test]
+    fn completion_scripts_cover_the_options() {
+        for shell in Shell::value_variants() {
+            let mut script = Vec::new();
+            clap_complete::generate(*shell, &mut Cli::command(), "mktop", &mut script);
+            let script = String::from_utf8(script).unwrap();
+            assert!(script.contains("no-docker"), "{shell}");
+        }
+    }
+
+    #[test]
+    fn completion_does_not_mix_with_the_monitor_options() {
+        assert!(Cli::try_parse_from(["mktop", "completion", "zsh"]).is_ok());
+        assert!(Cli::try_parse_from(["mktop", "--all", "completion", "zsh"]).is_err());
+    }
 }

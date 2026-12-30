@@ -1,6 +1,6 @@
 [package]
 name = "mktop"
-version = "0.3.2"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.98"
 description = "ホストとDockerコンテナを1画面で監視するTUIシステムモニター"
@@ -10,6 +10,7 @@ ansi-to-tui = "9"
 anyhow = "1"
 bollard = { version = "0.22", features = ["ssh"] }
 clap = { version = "4", features = ["derive"] }
+clap_complete = "4"
 crossterm = { version = "0.29", features = ["event-stream"] }
 futures-util = "0.3"
 ratatui = "0.30"
