@@ -69,9 +69,6 @@ const HELP: [(&str, &str); 28] = [
     ("", "press any key to close"),
 ];
 
-/// コンテナのメモリに上限も表示する、一覧の最小の幅。
-const MEMORY_LIMIT_WIDTH: u16 = 34;
-
 type Points = Vec<(f64, f64)>;
 
 struct Series {
@@ -630,7 +627,8 @@ struct Column<T: ?Sized> {
     right: bool,
     /// パネルの幅がこの値以上のときだけ表示する。
     min_width: u16,
-    cell: fn(&App, &T) -> Cell<'static>,
+    /// 最後の引数は列の幅。
+    cell: fn(&App, &T, u16) -> Cell<'static>,
 }
 
 fn draw_table<T>(
@@ -642,19 +640,24 @@ fn draw_table<T>(
     rows: &[&T],
     (sort, selected): (Sort, usize),
 ) -> usize {
-    let height = block.inner(area).height;
+    let inner = block.inner(area);
+    let height = inner.height;
     let shown: Vec<_> = columns
         .iter()
         .filter(|c| area.width >= c.min_width)
         .collect();
+    let widths = Layout::horizontal(shown.iter().map(|c| c.width))
+        .spacing(1)
+        .split(inner);
     let header = Row::new(
         shown
             .iter()
             .map(|c| header_cell(c.label, sort, c.sort, c.right)),
     );
-    let body = rows
-        .iter()
-        .map(|row| Row::new(shown.iter().map(|c| (c.cell)(app, row))));
+    let body = rows.iter().map(|row| {
+        let cells = shown.iter().zip(widths.iter());
+        Row::new(cells.map(|(c, rect)| (c.cell)(app, row, rect.width)))
+    });
     let table = Table::new(body, shown.iter().map(|c| c.width))
         .header(header)
         .row_highlight_style(Style::new().bg(SELECTED))
@@ -679,16 +682,15 @@ fn stat_cell(container: &Container, text: impl Fn(&ContainerStats) -> String) ->
     right(container.stats.as_ref().map_or("-".into(), text))
 }
 
-/// `width`は表全体の幅。狭いときは、名前が読めるように母数を省く。
-fn container_columns(has_many_hosts: bool, width: u16) -> Vec<Column<Container>> {
+fn container_columns(has_many_hosts: bool) -> Vec<Column<Container>> {
     let mut columns = vec![
         Column {
             label: "NAME",
-            width: Constraint::Fill(2),
+            width: Constraint::Fill(1),
             sort: Some(SortBy::Name),
             right: false,
             min_width: 0,
-            cell: |app, c: &Container| {
+            cell: |app, c: &Container, _| {
                 let color = match c.summary.state.as_str() {
                     "running" if c.summary.status.contains("unhealthy") => Color::Red,
                     "running" => Color::Green,
@@ -709,11 +711,11 @@ fn container_columns(has_many_hosts: bool, width: u16) -> Vec<Column<Container>>
         },
         Column {
             label: "CPU%",
-            width: Constraint::Length(7),
+            width: Constraint::Length(6),
             sort: Some(SortBy::Cpu),
             right: true,
             min_width: 0,
-            cell: |_, c| {
+            cell: |_, c, _| {
                 let usage = c.stats.as_ref().map_or(0.0, |s| s.cpu);
                 stat_cell(c, |s| format!("{:.1}", s.cpu)).fg(load_color(usage))
             },
@@ -723,75 +725,64 @@ fn container_columns(has_many_hosts: bool, width: u16) -> Vec<Column<Container>>
             width: Constraint::Length(8),
             sort: None,
             right: true,
-            min_width: 40,
-            cell: |_, c| stat_cell(c, container_cores),
+            min_width: 0,
+            cell: |_, c, _| stat_cell(c, container_cores),
         },
-        if width >= MEMORY_LIMIT_WIDTH {
-            Column {
-                label: "MEM",
-                width: Constraint::Length(11),
-                sort: Some(SortBy::Memory),
-                right: true,
-                min_width: 0,
-                cell: |_, c| stat_cell(c, container_memory),
-            }
-        } else {
-            Column {
-                label: "MEM",
-                width: Constraint::Length(7),
-                sort: Some(SortBy::Memory),
-                right: true,
-                min_width: 0,
-                cell: |_, c| stat_cell(c, |s| bytes(s.mem)),
-            }
+        Column {
+            label: "MEM",
+            width: Constraint::Length(7),
+            sort: Some(SortBy::Memory),
+            right: true,
+            min_width: 0,
+            cell: |_, c, _| stat_cell(c, |s| bytes(s.mem)),
         },
         Column {
             label: "NET↓",
-            width: Constraint::Length(8),
+            width: Constraint::Length(7),
             sort: None,
             right: true,
-            min_width: 84,
-            cell: |_, c| stat_cell(c, |s| rate(s.net_rx)),
+            min_width: 0,
+            cell: |_, c, _| stat_cell(c, |s| rate(s.net_rx)),
         },
         Column {
             label: "NET↑",
-            width: Constraint::Length(8),
+            width: Constraint::Length(7),
             sort: None,
             right: true,
-            min_width: 84,
-            cell: |_, c| stat_cell(c, |s| rate(s.net_tx)),
+            min_width: 0,
+            cell: |_, c, _| stat_cell(c, |s| rate(s.net_tx)),
         },
         Column {
             label: "DISK R",
-            width: Constraint::Length(8),
+            width: Constraint::Length(7),
             sort: None,
             right: true,
-            min_width: 110,
-            cell: |_, c| stat_cell(c, |s| rate(s.disk_read)),
+            min_width: 0,
+            cell: |_, c, _| stat_cell(c, |s| rate(s.disk_read)),
         },
         Column {
             label: "DISK W",
-            width: Constraint::Length(8),
+            width: Constraint::Length(7),
             sort: None,
             right: true,
-            min_width: 110,
-            cell: |_, c| stat_cell(c, |s| rate(s.disk_write)),
+            min_width: 0,
+            cell: |_, c, _| stat_cell(c, |s| rate(s.disk_write)),
         },
         Column {
             label: "STATUS",
             width: Constraint::Fill(1),
             sort: Some(SortBy::Uptime),
             right: false,
-            min_width: 50,
-            cell: |_, c| Cell::new(c.summary.status.clone()),
+            min_width: 0,
+            cell: |_, c, _| Cell::new(c.summary.status.clone()),
         },
         Column {
             label: "IMAGE",
             width: Constraint::Fill(1),
             sort: None,
             right: false,
-            min_width: 90,
-            cell: |_, c| Cell::new(c.summary.image.clone()).fg(MUTED),
+            min_width: 0,
+            cell: |_, c, _| Cell::new(c.summary.image.clone()).fg(MUTED),
         },
     ];
     if has_many_hosts {
@@ -801,10 +792,68 @@ fn container_columns(has_many_hosts: bool, width: u16) -> Vec<Column<Container>>
             sort: None,
             right: false,
             min_width: 0,
-            cell: |app, c| Cell::new(app.hosts[c.key.host].name.clone()).fg(ACCENT),
+            cell: |app, c, _| Cell::new(app.hosts[c.key.host].name.clone()).fg(ACCENT),
         });
     }
     columns
+}
+
+/// 名前の長さと表の幅に合わせて列を選ぶ。余った幅は、伸縮する列（なければ名前）に回す。
+fn fit_container_columns(columns: &mut Vec<Column<Container>>, rows: &[&Container], width: u16) {
+    const MEMORY_LIMIT_WIDTH: u16 = 11;
+    const MIN_NAME_WIDTH: u16 = 14;
+    /// 優先する順。同じ組の列は、まとめて表示するか省く。
+    const OPTIONAL: [&[&str]; 7] = [
+        &["CORES"],
+        &["STATUS"],
+        &["NET↓", "NET↑"],
+        &["DISK R", "DISK W"],
+        &["IMAGE"],
+        &["NET"],
+        &["CPU HISTORY"],
+    ];
+    // 列の間の1文字を含む
+    let needed = |column: &Column<Container>| match (column.width, column.label) {
+        (Constraint::Length(width), _) => width + 1,
+        (_, "STATUS") => 15,
+        (_, "IMAGE") => 17,
+        _ => 9,
+    };
+    let names = rows.iter().map(|c| Span::from(&c.summary.name).width());
+    let longest = (names.max().unwrap_or(0) as u16).saturating_add(2);
+    let name = longest.min(MIN_NAME_WIDTH.max(width / 3));
+    let is_optional = |label| OPTIONAL.iter().any(|group| group.contains(&label));
+    let mut used = name
+        + columns
+            .iter()
+            .filter(|c| c.label != "NAME" && !is_optional(c.label))
+            .map(needed)
+            .sum::<u16>();
+
+    let mut shown: Vec<&str> = Vec::new();
+    if let Some(memory) = columns.iter_mut().find(|c| c.label == "MEM") {
+        let limited = used - needed(memory) + MEMORY_LIMIT_WIDTH + 1;
+        if limited <= width {
+            used = limited;
+            memory.width = Constraint::Length(MEMORY_LIMIT_WIDTH);
+            memory.cell = |_, c, _| stat_cell(c, container_memory);
+            for group in OPTIONAL {
+                let added = columns.iter().filter(|c| group.contains(&c.label));
+                let total = used + added.map(needed).sum::<u16>();
+                if total > width {
+                    break;
+                }
+                used = total;
+                shown.extend(group);
+            }
+        }
+    }
+    columns.retain(|c| !is_optional(c.label) || shown.contains(&c.label));
+    let is_flexible = |c: &Column<Container>| matches!(c.width, Constraint::Fill(_));
+    if columns.iter().skip(1).any(is_flexible) {
+        let spare = width.saturating_sub(used);
+        columns[0].width = Constraint::Length(longest.min(name + spare));
+    }
 }
 
 fn draw_containers(frame: &mut Frame, app: &mut App, area: Rect) {
@@ -831,7 +880,8 @@ fn draw_containers(frame: &mut Frame, app: &mut App, area: Rect) {
         app.container_list.sort,
         app.container_list.selection.index(),
     );
-    let columns = container_columns(app.hosts.len() > 1, area.width);
+    let mut columns = container_columns(app.hosts.len() > 1);
+    fit_container_columns(&mut columns, &rows, block.inner(area).width);
     let offset = draw_table(frame, app, area, block, &columns, &rows, list);
     app.first_rows.insert(Panel::Containers, offset);
 }
@@ -868,7 +918,7 @@ fn process_columns<'a>() -> Vec<Column<ProcessRow<'a>>> {
             sort: Some(SortBy::Pid),
             right: true,
             min_width: 0,
-            cell: |_, p| right(p.pid.to_string()),
+            cell: |_, p, _| right(p.pid.to_string()),
         },
         Column {
             label: "COMMAND",
@@ -876,7 +926,7 @@ fn process_columns<'a>() -> Vec<Column<ProcessRow<'a>>> {
             sort: Some(SortBy::Name),
             right: false,
             min_width: 0,
-            cell: |app, p| command_cell(app, &p.prefix, p.summary.clone()),
+            cell: |app, p, _| command_cell(app, &p.prefix, p.summary.clone()),
         },
         Column {
             label: "CPU%",
@@ -884,7 +934,7 @@ fn process_columns<'a>() -> Vec<Column<ProcessRow<'a>>> {
             sort: Some(SortBy::Cpu),
             right: true,
             min_width: 0,
-            cell: |_, p| right(format!("{:.1}", p.cpu)).fg(load_color(p.cpu)),
+            cell: |_, p, _| right(format!("{:.1}", p.cpu)).fg(load_color(p.cpu)),
         },
         Column {
             label: "MEM",
@@ -892,7 +942,7 @@ fn process_columns<'a>() -> Vec<Column<ProcessRow<'a>>> {
             sort: Some(SortBy::Memory),
             right: true,
             min_width: 0,
-            cell: |_, p| right(bytes(p.mem)),
+            cell: |_, p, _| right(bytes(p.mem)),
         },
         Column {
             label: "MEM%",
@@ -900,7 +950,7 @@ fn process_columns<'a>() -> Vec<Column<ProcessRow<'a>>> {
             sort: None,
             right: true,
             min_width: 85,
-            cell: |app, p| {
+            cell: |app, p, _| {
                 let total = app.system.as_ref().map_or(0, |s| s.mem_total).max(1);
                 right(format!("{:.1}", p.mem as f64 / total as f64 * 100.0))
             },
@@ -911,7 +961,7 @@ fn process_columns<'a>() -> Vec<Column<ProcessRow<'a>>> {
             sort: None,
             right: false,
             min_width: 70,
-            cell: |_, p| state_cell(p.state),
+            cell: |_, p, _| state_cell(p.state),
         },
         Column {
             label: "UPTIME",
@@ -919,7 +969,7 @@ fn process_columns<'a>() -> Vec<Column<ProcessRow<'a>>> {
             sort: Some(SortBy::Uptime),
             right: true,
             min_width: 70,
-            cell: |_, p| right(duration(p.uptime)),
+            cell: |_, p, _| right(duration(p.uptime)),
         },
         Column {
             label: "READ",
@@ -927,7 +977,7 @@ fn process_columns<'a>() -> Vec<Column<ProcessRow<'a>>> {
             sort: None,
             right: true,
             min_width: 120,
-            cell: |_, p| right(rate(p.read)),
+            cell: |_, p, _| right(rate(p.read)),
         },
         Column {
             label: "WRITE",
@@ -935,7 +985,7 @@ fn process_columns<'a>() -> Vec<Column<ProcessRow<'a>>> {
             sort: None,
             right: true,
             min_width: 120,
-            cell: |_, p| right(rate(p.write)),
+            cell: |_, p, _| right(rate(p.write)),
         },
         Column {
             label: "USER",
@@ -943,7 +993,7 @@ fn process_columns<'a>() -> Vec<Column<ProcessRow<'a>>> {
             sort: None,
             right: false,
             min_width: 100,
-            cell: |_, p| Cell::new(p.user.clone()),
+            cell: |_, p, _| Cell::new(p.user.clone()),
         },
         Column {
             label: "CONTAINER",
@@ -951,7 +1001,7 @@ fn process_columns<'a>() -> Vec<Column<ProcessRow<'a>>> {
             sort: None,
             right: false,
             min_width: 60,
-            cell: |app, p| {
+            cell: |app, p, _| {
                 let name = p.container_id.as_deref().map(|id| {
                     app.container_name(id)
                         .map_or_else(|| id.chars().take(12).collect(), str::to_string)
