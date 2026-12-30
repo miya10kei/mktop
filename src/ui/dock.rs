@@ -137,7 +137,7 @@ fn container_columns(has_many_hosts: bool) -> Vec<Column<Container>> {
             sort: None,
             right: true,
             min_width: 0,
-            cell: |_, c, _| stat_cell(c, |s| rate(s.net_rx + s.net_tx)),
+            cell: |_, c, _| stat_cell(c, |s| measured_rate(s.net())),
         },
     );
     columns.insert(
@@ -609,6 +609,29 @@ mod tests {
             let screen = render(&mut app, width, height).join("\n");
             assert_eq!(screen.contains("0.5/1.5"), cores, "{screen}");
             assert_eq!(screen.contains("100M/512M"), mem, "{screen}");
+        }
+    }
+
+    #[test]
+    fn unavailable_traffic_is_not_shown_as_zero() {
+        let mut app = app();
+        let key = app.visible_containers()[0].key.clone();
+        for (net, expected) in [(None, "-"), (Some(0.0), "0B/s")] {
+            let stats = ContainerStats {
+                net_rx: net,
+                net_tx: net,
+                ..Default::default()
+            };
+            let key = key.clone();
+            app.on_event(crate::event::Event::Stats { key, stats });
+            for (width, height) in [(240, 8), (200, 42)] {
+                let screen = render(&mut app, width, height);
+                let header = screen.iter().find(|row| row.contains("CPU%")).unwrap();
+                let end = header.find("NET").map(|at| header[..at].chars().count());
+                let row = screen.iter().find(|row| row.contains("● web")).unwrap();
+                let cell: String = row.chars().skip(end.unwrap() - 3).take(7).collect();
+                assert_eq!(cell.trim(), expected, "{row}");
+            }
         }
     }
 

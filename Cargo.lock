@@ -1129,7 +1129,7 @@ dependencies = [
 
 [[package]]
 name = "mktop"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "ansi-to-tui",
  "anyhow",
