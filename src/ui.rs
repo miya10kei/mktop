@@ -383,7 +383,11 @@ fn draw_cpu(frame: &mut Frame, app: &App, area: Rect) {
         frame.render_widget(Paragraph::new("collecting…").block(block), area);
         return;
     };
-    let mut title = vec![" CPU ".bold(), format!("{:.1}% ", system.cpu).fg(ACCENT)];
+    let cores = cores_used(system.cpu, system.cores.len());
+    let mut title = vec![
+        " CPU ".bold(),
+        format!("{:.1}% ({cores} cores) ", system.cpu).fg(ACCENT),
+    ];
     let mut series: Vec<_> = (0..system.cores.len())
         .map(|core| {
             let points = points(app, |s| s.cores.get(core).copied().unwrap_or(0.0));
@@ -394,7 +398,10 @@ fn draw_cpu(frame: &mut Frame, app: &App, area: Rect) {
     if let Some(linked) = linked_series(app, |s| s.cpu / s.online_cpus.max(1) as f64) {
         // 連動中は、コンテナの線がコア別の線に埋もれないようにする
         series.retain(|s| s.name == "avg");
-        title.push(legend(&linked, percent));
+        let stats = app.linked_container().and_then(|c| c.stats.as_ref());
+        title.push(usage_legend(&linked, |percent| {
+            stats.map(|s| cores_used(percent, s.online_cpus.max(1) as usize))
+        }));
         series.push(linked);
     }
     let block = graph_panel(app, Panel::Cpu, title);
@@ -441,8 +448,20 @@ fn load_color(percent: f64) -> Color {
     }
 }
 
-fn percent(value: f64) -> String {
-    format!("{value:.1}%")
+/// 全コアに対する使用率を、「使用中のコア数/全コア数」で表す。
+fn cores_used(percent: f64, cores: usize) -> String {
+    format!("{:.1}/{cores}", percent / 100.0 * cores as f64)
+}
+
+fn bytes_used(used: u64, total: u64) -> String {
+    format!("{}/{}", bytes(used), bytes(total))
+}
+
+/// 使用率に、`fraction`が返す「使用量/全体」を添える。
+fn usage_legend(series: &Series, fraction: impl Fn(f64) -> Option<String>) -> Span<'static> {
+    let latest = series.points.last().map_or(0.0, |(_, y)| *y);
+    let fraction = fraction(latest).map_or_else(String::new, |f| format!("({f}) "));
+    format!("{} {latest:.1}% {fraction}", series.name).fg(series.color)
 }
 
 fn legend(series: &Series, format: fn(f64) -> String) -> Span<'static> {
@@ -453,19 +472,26 @@ fn legend(series: &Series, format: fn(f64) -> String) -> Span<'static> {
 fn draw_memory(frame: &mut Frame, app: &App, area: Rect) {
     let mut title = vec![" Memory ".bold()];
     if let Some(s) = &app.system {
-        title.push(format!("{}/{} ", bytes(s.mem_used), bytes(s.mem_total)).fg(Color::Green));
-        if s.swap_total > 0 {
-            let swap = format!("swap {}/{} ", bytes(s.swap_used), bytes(s.swap_total));
-            title.push(swap.fg(Color::Yellow));
-        }
+        let percent = app.samples.back().map_or(0.0, |sample| sample.mem);
+        let used = bytes_used(s.mem_used, s.mem_total);
+        title.push(format!("{percent:.1}% ({used}) ").fg(Color::Green));
     }
     let mut series = vec![
         Series::new("swap", Color::Yellow, points(app, |s| s.swap)),
         Series::new("ram", Color::Green, points(app, |s| s.mem)),
     ];
     if let Some(linked) = linked_series(app, |s| s.mem as f64 / s.mem_limit.max(1) as f64 * 100.0) {
-        title.push(legend(&linked, |v| format!("{v:.1}% of limit")));
+        let stats = app.linked_container().and_then(|c| c.stats.as_ref());
+        title.push(usage_legend(&linked, |_| {
+            let stats = stats.filter(|s| s.mem_limit > 0)?;
+            Some(bytes_used(stats.mem, stats.mem_limit))
+        }));
         series.push(linked);
+    }
+    // 幅が足りないときは、末尾のswapから切れるようにする
+    if let Some(s) = app.system.as_ref().filter(|s| s.swap_total > 0) {
+        let swap = format!("swap {} ", bytes_used(s.swap_used, s.swap_total));
+        title.push(swap.fg(Color::Yellow));
     }
     let block = graph_panel(app, Panel::Memory, title);
     draw_chart(frame, app, block, area, &series, 100.0, percent_label);
@@ -1221,6 +1247,19 @@ mod tests {
                 assert_eq!(row(&[Panel::Disk, Panel::Usage]), [(0, 50), (50, 100)]);
             }
         }
+    }
+
+    #[test]
+    fn cpu_and_memory_show_what_the_percentage_is_of() {
+        let mut app = app();
+        press(&mut app, KeyCode::Esc);
+        let system = app.system.as_ref().unwrap();
+        let cpu = format!("({} cores)", cores_used(system.cpu, system.cores.len()));
+        let mem = format!("({})", bytes_used(system.mem_used, system.mem_total));
+        let screen = render(&mut app, 200, 50);
+        assert!(screen.contains(&cpu), "{cpu}: {screen}");
+        assert!(screen.contains(&mem), "{mem}: {screen}");
+        assert_eq!(cores_used(25.0, 8), "2.0/8");
     }
 
     #[test]
