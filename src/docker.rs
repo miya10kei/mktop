@@ -14,6 +14,7 @@ use bollard::{
     container::LogOutput,
     models::{
         ContainerCpuStats, ContainerStatsResponse, ContainerSummary as ApiContainer, EventMessage,
+        HostConfig,
     },
     query_parameters::{
         EventsOptionsBuilder, ListContainersOptionsBuilder, LogsOptionsBuilder,
@@ -60,6 +61,8 @@ pub struct ContainerStats {
     /// `docker stats`と同じく、1コアを使い切ると100%になる。
     pub cpu: f64,
     pub online_cpus: u32,
+    /// 使えるコア数。`--cpus`などの割り当てがなければ、Dockerホストのコア数と同じ。
+    pub cpu_limit: f64,
     pub mem: u64,
     pub mem_limit: u64,
     pub net_rx: f64,
@@ -229,7 +232,7 @@ async fn monitor(index: usize, host: Arc<DockerHost>, events: Sender<Event>) {
                         } else {
                             poll_samples(client.clone(), key.id.clone())
                         };
-                        tokio::spawn(watch_stats(samples, key, events.clone()))
+                        tokio::spawn(watch_stats(client.clone(), samples, key, events.clone()))
                     });
                 }
                 let event = Event::Containers {
@@ -355,11 +358,41 @@ fn poll_samples(client: Docker, id: String) -> BoxStream<'static, ContainerStats
     .boxed()
 }
 
+/// コンテナに割り当てられたコア数。上限がなければ`None`を返す。
+fn cpu_limit(config: &HostConfig) -> Option<f64> {
+    let positive = |value: Option<i64>| value.filter(|v| *v > 0).map(|v| v as f64);
+    let nano = positive(config.nano_cpus).map(|v| v / 1e9);
+    let quota = positive(config.cpu_quota)
+        .map(|quota| quota / positive(config.cpu_period).unwrap_or(100_000.0));
+    let cpuset = config.cpuset_cpus.as_deref().and_then(count_cpuset);
+    [nano, quota, cpuset.map(f64::from)]
+        .into_iter()
+        .flatten()
+        .reduce(f64::min)
+}
+
+/// 「0-2,5」のような指定に含まれるコアの数。
+fn count_cpuset(cpuset: &str) -> Option<u32> {
+    cpuset
+        .split(',')
+        .map(|range| {
+            let (first, last) = range.split_once('-').unwrap_or((range, range));
+            let [first, last] = [first, last].map(|v| v.trim().parse::<u32>().ok());
+            Some(last?.checked_sub(first?)? + 1)
+        })
+        .sum()
+}
+
 async fn watch_stats(
+    client: Docker,
     mut samples: BoxStream<'static, ContainerStatsResponse>,
     key: ContainerKey,
     events: Sender<Event>,
 ) {
+    let container = client.inspect_container(&key.id, None).await.ok();
+    let limit = container
+        .and_then(|c| c.host_config)
+        .and_then(|config| cpu_limit(&config));
     let mut previous: Option<(Instant, ContainerCpuStats, IoTotals)> = None;
     while let Some(response) = samples.next().await {
         let now = Instant::now();
@@ -368,9 +401,10 @@ async fn watch_stats(
             compute_stats(&response, cpu, totals, ((now - *at).as_secs_f64(), *io))
         });
         previous = response.cpu_stats.map(|cpu| (now, cpu, totals));
-        let Some(stats) = stats else {
+        let Some(mut stats) = stats else {
             continue;
         };
+        stats.cpu_limit = limit.map_or(stats.cpu_limit, |limit| limit.min(stats.cpu_limit));
         let key = key.clone();
         if events.send(Event::Stats { key, stats }).await.is_err() {
             return;
@@ -444,6 +478,7 @@ fn compute_stats(
     Some(ContainerStats {
         cpu: cpu_delta as f64 / system_delta as f64 * online_cpus as f64 * 100.0,
         online_cpus,
+        cpu_limit: online_cpus as f64,
         mem,
         mem_limit: memory.and_then(|m| m.limit).unwrap_or(0),
         net_rx: rate(|t| t.rx),
@@ -794,6 +829,22 @@ mod tests {
         };
         let totals = IoTotals::from(&response);
         assert_eq!((totals.read, totals.write), (3, 30));
+    }
+
+    #[test]
+    fn cpu_limit_is_the_smallest_of_the_settings() {
+        let config = |nano_cpus, cpu_quota, cpuset: &str| HostConfig {
+            nano_cpus: Some(nano_cpus),
+            cpu_quota: Some(cpu_quota),
+            cpu_period: Some(0),
+            cpuset_cpus: Some(cpuset.into()),
+            ..Default::default()
+        };
+        assert_eq!(cpu_limit(&config(0, 0, "")), None);
+        assert_eq!(cpu_limit(&config(1_500_000_000, 0, "")), Some(1.5));
+        assert_eq!(cpu_limit(&config(0, 50_000, "")), Some(0.5));
+        assert_eq!(cpu_limit(&config(0, 0, "0-2,5")), Some(4.0));
+        assert_eq!(cpu_limit(&config(3_000_000_000, 0, "0,1")), Some(2.0));
     }
 
     #[test]

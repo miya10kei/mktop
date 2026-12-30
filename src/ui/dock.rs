@@ -3,7 +3,6 @@
 use std::{collections::VecDeque, time::Instant};
 
 use super::*;
-use crate::docker::ContainerStats;
 
 const MAX_HEIGHT: u16 = 19;
 const MIN_WIDTH: u16 = 50;
@@ -11,10 +10,10 @@ const STRIP_HEIGHT: u16 = 2;
 const THREE_COLUMNS_WIDTH: u16 = 110;
 const HISTORY_WIDTH: u16 = 14;
 const STRIP_GRAPH_WIDTH: usize = 14;
-/// 「1023M/15.7G」が収まる幅。
-const FRACTION_WIDTH: u16 = 11;
+/// 「12.3/16 cores」が収まる幅。
+const FRACTION_WIDTH: u16 = 13;
 /// グラフがこの幅より狭くなるときは、「使用量/全体」を表示しない。
-const MIN_GRAPH_WIDTH: u16 = 6;
+const MIN_GRAPH_WIDTH: u16 = 4;
 
 pub fn fits(area: Rect) -> bool {
     area.height <= MAX_HEIGHT && area.width >= MIN_WIDTH
@@ -123,32 +122,32 @@ fn draw_containers(frame: &mut Frame, app: &App, area: Rect) -> usize {
         app.container_list.sort,
         app.container_list.selection.index(),
     );
-    let columns = container_columns(app.hosts.len() > 1);
+    let columns = container_columns(app.hosts.len() > 1, area.width);
     draw_table(frame, app, area, Block::new(), &columns, &rows, list)
 }
 
-fn container_columns(has_many_hosts: bool) -> Vec<Column<Container>> {
-    let mut columns = super::container_columns(has_many_hosts);
-    columns.retain(|c| matches!(c.label, "NAME" | "CPU%" | "MEM" | "HOST"));
+fn container_columns(has_many_hosts: bool, width: u16) -> Vec<Column<Container>> {
+    let mut columns = super::container_columns(has_many_hosts, width);
+    columns.retain(|c| matches!(c.label, "NAME" | "CPU%" | "CORES" | "MEM" | "HOST"));
     columns.insert(
-        3,
+        4,
         Column {
             label: "NET",
             width: Constraint::Length(8),
             sort: None,
             right: true,
-            min_width: 44,
+            min_width: 52,
             cell: |_, c| stat_cell(c, |s| rate(s.net_rx + s.net_tx)),
         },
     );
     columns.insert(
-        4,
+        5,
         Column {
             label: "CPU HISTORY",
             width: Constraint::Length(HISTORY_WIDTH),
             sort: None,
             right: false,
-            min_width: 54,
+            min_width: 66,
             cell: |app, c| {
                 let is_linked = app.linked.as_ref() == Some(&c.key);
                 let color = if is_linked { LINKED } else { MUTED };
@@ -311,7 +310,7 @@ fn metrics(app: &App) -> Vec<Metric> {
     };
     let mut metrics = vec![
         Metric {
-            fraction: Some(cores_used(system.cpu, system.cores.len())),
+            fraction: Some(with_unit(cores_used(system.cpu, system.cores.len()))),
             ..usage("CPU", points(app, |s| s.cpu))
         },
         Metric {
@@ -351,6 +350,16 @@ fn metrics(app: &App) -> Vec<Metric> {
         });
     }
     metrics
+}
+
+/// 単位を付けると列に収まらないときは、値だけを返す。
+fn with_unit(cores: String) -> String {
+    let text = format!("{cores} cores");
+    if text.len() <= FRACTION_WIDTH as usize {
+        text
+    } else {
+        cores
+    }
 }
 
 fn usage_color(percent: f64) -> Color {
@@ -465,7 +474,13 @@ fn draw_strip(frame: &mut Frame, app: &App, area: Rect) {
         let is_linked = app.linked.as_ref() == Some(&container.key);
         containers.push(if is_linked { name.fg(LINKED) } else { name });
         containers.push(format!("{:.1}% ", stats.cpu).fg(load_color(stats.cpu)));
-        containers.push(format!("{}   ", bytes(stats.mem)).fg(MUTED));
+        let usage = if area.height > 1 {
+            let (cores, mem) = (container_cores(stats), container_memory(stats));
+            format!("{cores} cores {mem}   ")
+        } else {
+            format!("{}   ", bytes(stats.mem))
+        };
+        containers.push(usage.fg(MUTED));
     }
     let lines = if area.height > 1 {
         vec![Line::from(host), Line::from(containers)]
@@ -561,13 +576,39 @@ mod tests {
     fn host_shows_what_the_percentage_is_of() {
         let mut app = app();
         let system = app.system.as_ref().unwrap();
-        let cpu = cores_used(system.cpu, system.cores.len());
+        let cpu = format!("{} cores", cores_used(system.cpu, system.cores.len()));
         let mem = bytes_used(system.mem_used, system.mem_total);
         for (width, height, is_shown) in [(160, 8, true), (110, 8, true), (60, 8, false)] {
             let screen = render(&mut app, width, height);
             let row = |label: &str| screen.iter().find(|row| row.contains(label)).unwrap();
             assert_eq!(row("CPU  ").contains(&cpu), is_shown, "{screen:#?}");
             assert_eq!(row("MEM  ").contains(&mem), is_shown, "{screen:#?}");
+        }
+    }
+
+    #[test]
+    fn containers_show_their_limits() {
+        let mut app = app();
+        let key = app.visible_containers()[0].key.clone();
+        let stats = ContainerStats {
+            cpu: 50.0,
+            online_cpus: 4,
+            cpu_limit: 1.5,
+            mem: 100 << 20,
+            mem_limit: 512 << 20,
+            ..Default::default()
+        };
+        app.on_event(crate::event::Event::Stats { key, stats });
+        for (width, height, cores, mem) in [
+            (130, 8, true, true),
+            (110, 8, false, true),
+            (60, 8, false, false),
+            (150, 2, true, true),
+            (160, 40, true, true),
+        ] {
+            let screen = render(&mut app, width, height).join("\n");
+            assert_eq!(screen.contains("0.5/1.5"), cores, "{screen}");
+            assert_eq!(screen.contains("100M/512M"), mem, "{screen}");
         }
     }
 

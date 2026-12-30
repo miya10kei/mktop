@@ -18,6 +18,7 @@ use ratatui::{
 use crate::{
     app::{App, Container, HostStatus, LogView, Modal, Panel, ProcessRow, Sample, Sort, SortBy},
     command,
+    docker::ContainerStats,
     event::TopTable,
     format::{bytes, duration, rate},
     icon,
@@ -67,6 +68,9 @@ const HELP: [(&str, &str); 28] = [
     ("u", "sort by uptime"),
     ("", "press any key to close"),
 ];
+
+/// コンテナのメモリに上限も表示する、一覧の最小の幅。
+const MEMORY_LIMIT_WIDTH: u16 = 34;
 
 type Points = Vec<(f64, f64)>;
 
@@ -320,10 +324,7 @@ fn to_points(values: impl Iterator<Item = (Instant, f64)>, now: Instant, window:
         .collect()
 }
 
-fn linked_series(
-    app: &App,
-    value: impl Fn(&crate::docker::ContainerStats) -> f64,
-) -> Option<Series> {
+fn linked_series(app: &App, value: impl Fn(&ContainerStats) -> f64) -> Option<Series> {
     let container = app.linked_container()?;
     let values = container
         .history
@@ -451,6 +452,19 @@ fn load_color(percent: f64) -> Color {
 /// 全コアに対する使用率を、「使用中のコア数/全コア数」で表す。
 fn cores_used(percent: f64, cores: usize) -> String {
     format!("{:.1}/{cores}", percent / 100.0 * cores as f64)
+}
+
+/// コンテナが使用中のコア数と、使えるコア数。
+fn container_cores(stats: &ContainerStats) -> String {
+    let limit = (stats.cpu_limit * 100.0).round() / 100.0;
+    format!("{:.1}/{limit}", stats.cpu / 100.0)
+}
+
+fn container_memory(stats: &ContainerStats) -> String {
+    match stats.mem_limit {
+        0 => bytes(stats.mem),
+        limit => bytes_used(stats.mem, limit),
+    }
 }
 
 fn bytes_used(used: u64, total: u64) -> String {
@@ -661,14 +675,12 @@ fn centered_state(rows: usize, selected: usize, height: u16) -> TableState {
         .with_selected((rows > 0).then_some(selected))
 }
 
-fn stat_cell(
-    container: &Container,
-    text: impl Fn(&crate::docker::ContainerStats) -> String,
-) -> Cell<'static> {
+fn stat_cell(container: &Container, text: impl Fn(&ContainerStats) -> String) -> Cell<'static> {
     right(container.stats.as_ref().map_or("-".into(), text))
 }
 
-fn container_columns(has_many_hosts: bool) -> Vec<Column<Container>> {
+/// `width`は表全体の幅。狭いときは、名前が読めるように母数を省く。
+fn container_columns(has_many_hosts: bool, width: u16) -> Vec<Column<Container>> {
     let mut columns = vec![
         Column {
             label: "NAME",
@@ -707,19 +719,38 @@ fn container_columns(has_many_hosts: bool) -> Vec<Column<Container>> {
             },
         },
         Column {
-            label: "MEM",
-            width: Constraint::Length(7),
-            sort: Some(SortBy::Memory),
+            label: "CORES",
+            width: Constraint::Length(8),
+            sort: None,
             right: true,
-            min_width: 0,
-            cell: |_, c| stat_cell(c, |s| bytes(s.mem)),
+            min_width: 40,
+            cell: |_, c| stat_cell(c, container_cores),
+        },
+        if width >= MEMORY_LIMIT_WIDTH {
+            Column {
+                label: "MEM",
+                width: Constraint::Length(11),
+                sort: Some(SortBy::Memory),
+                right: true,
+                min_width: 0,
+                cell: |_, c| stat_cell(c, container_memory),
+            }
+        } else {
+            Column {
+                label: "MEM",
+                width: Constraint::Length(7),
+                sort: Some(SortBy::Memory),
+                right: true,
+                min_width: 0,
+                cell: |_, c| stat_cell(c, |s| bytes(s.mem)),
+            }
         },
         Column {
             label: "NET↓",
             width: Constraint::Length(8),
             sort: None,
             right: true,
-            min_width: 60,
+            min_width: 84,
             cell: |_, c| stat_cell(c, |s| rate(s.net_rx)),
         },
         Column {
@@ -727,7 +758,7 @@ fn container_columns(has_many_hosts: bool) -> Vec<Column<Container>> {
             width: Constraint::Length(8),
             sort: None,
             right: true,
-            min_width: 60,
+            min_width: 84,
             cell: |_, c| stat_cell(c, |s| rate(s.net_tx)),
         },
         Column {
@@ -800,7 +831,7 @@ fn draw_containers(frame: &mut Frame, app: &mut App, area: Rect) {
         app.container_list.sort,
         app.container_list.selection.index(),
     );
-    let columns = container_columns(app.hosts.len() > 1);
+    let columns = container_columns(app.hosts.len() > 1, area.width);
     let offset = draw_table(frame, app, area, block, &columns, &rows, list);
     app.first_rows.insert(Panel::Containers, offset);
 }
